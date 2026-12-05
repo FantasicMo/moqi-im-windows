@@ -28,6 +28,7 @@ add_library(MoqiTextService SHARED
     MoqiTextService.h
     MoqiCandidateWindow.cpp
     MoqiCandidateWindow.h
+    MoqiUiStyle.h
     MoqiClient.cpp
     MoqiClient.h
     MoqiLangBarButton.cpp

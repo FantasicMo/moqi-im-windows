@@ -31,6 +31,7 @@
 #include <Shellapi.h>
 #include <sys/stat.h>
 #include <cwctype>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -811,12 +812,16 @@ void TextService::createCandidateWindow(Ime::EditSession* session) {
 		candidateWindow_ = new Moqi::CandidateWindow(this, session); // assigning to smart ptr also inrease ref count
 		candidateWindow_->Release();  // decrease ref count caused by new
 
+		uiStyleLoader_.reloadIfChanged(true);
+		candidateWindow_->setUiStyle(uiStyleLoader_.current());
 		candidateWindow_->setFont(font_);
 		candidateWindow_->setCommentFont(commentFont_);
 		candidateWindow_->setBackgroundColor(candBackgroundColor_);
 		candidateWindow_->setHighlightColor(candHighlightColor_);
 		candidateWindow_->setTextColor(candTextColor_);
 		candidateWindow_->setHighlightTextColor(candHighlightTextColor_);
+		candidateWindow_->setCommentColor(candCommentColor_);
+		candidateWindow_->setCommentHighlightColor(candCommentHighlightColor_);
 		candidateWindow_->setPreeditText(effectiveInlinePreedit() ? L"" : candidatePreedit_);
 		candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
 		auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
@@ -877,6 +882,11 @@ void TextService::updateCandidates(Ime::EditSession* session) {
 	}
 	candidateWindow_->syncOwner(session);
 
+	const bool uiStyleChanged = uiStyleLoader_.reloadIfChanged(false);
+	if (uiStyleChanged) {
+		candidateWindow_->setUiStyle(uiStyleLoader_.current());
+	}
+
 	applyCandidateAppearanceNow();
 
 	const std::wstring renderedPreedit = effectiveInlinePreedit() ? L"" : candidatePreedit_;
@@ -907,7 +917,7 @@ void TextService::updateCandidates(Ime::EditSession* session) {
 		hasAppliedCandidateCursor_ = false;
 	}
 
-	moveCandidateWindowToInputRect(session, L"updateCandidates", true);
+	moveCandidateWindowToInputRect(session, L"updateCandidates", !uiStyleChanged && !contentChanged);
 
 	if (showingCandidates_) {
 		candidateWindow_->Show(shouldShowCandidateWindowUI_ ? TRUE : FALSE);
@@ -1005,7 +1015,87 @@ bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, cons
 		return false;
 	}
 
-	const POINT nextPos{textRect.left, textRect.bottom};
+	const CandidateUiStyle& style = candidateWindow_->uiStyle();
+	int winW = 0;
+	int winH = 0;
+	candidateWindow_->size(&winW, &winH);
+
+	const POINT monitorAnchor{textRect.left, textRect.bottom};
+	HMONITOR monitor = ::MonitorFromPoint(monitorAnchor, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO mi{};
+	mi.cbSize = sizeof(mi);
+	RECT work{0, 0, ::GetSystemMetrics(SM_CXSCREEN), ::GetSystemMetrics(SM_CYSCREEN)};
+	if (monitor && ::GetMonitorInfoW(monitor, &mi)) {
+		work = mi.rcWork;
+	}
+
+	const int gapY = candidateWindow_->scaledCaretGapY();
+	const int gapX = candidateWindow_->scaledCaretGapX();
+	const int screenPad = candidateWindow_->scaledPx(4);
+
+	int anchorX = textRect.left;
+	if (style.anchorToCompositionStart) {
+		RECT compRect{};
+		if (compositionRect(session, &compRect)) {
+			const bool nonDegenerate =
+				!(compRect.left == 0 && compRect.top == 0 && compRect.right == 0 && compRect.bottom == 0);
+			const bool sameBand = std::abs(compRect.top - textRect.top) <= candidateWindow_->scaledPx(120);
+			const bool inWorkX = compRect.left >= work.left - 32 && compRect.left <= work.right + 32;
+			if (nonDegenerate && sameBand && inWorkX) {
+				anchorX = compRect.left;
+			}
+		}
+	}
+
+	const int fallbackLineH = candidateWindow_->scaledPx(20);
+	const int lineTop = (textRect.bottom > textRect.top) ? textRect.top : (textRect.top - fallbackLineH);
+	const int lineBottom = textRect.bottom;
+	const int belowY = lineBottom + gapY;
+	const int aboveY = lineTop - winH - gapY;
+	const int spaceBelow = static_cast<int>(work.bottom) - belowY;
+	const int spaceAbove = (lineTop - gapY) - static_cast<int>(work.top);
+
+	int nextX = anchorX;
+	int nextY = belowY;
+	bool overlapsLineVertically = false;
+
+	if (belowY + winH <= work.bottom) {
+		nextY = belowY;
+	} else if (style.flipAboveWhenBottomClipped && aboveY >= work.top) {
+		nextY = aboveY;
+	} else if (style.flipAboveWhenBottomClipped && spaceAbove > spaceBelow) {
+		nextY = (std::max)(static_cast<int>(work.top) + screenPad, aboveY);
+		overlapsLineVertically = (nextY + winH > lineTop - 1);
+	} else {
+		nextY = (std::max)(static_cast<int>(work.top) + screenPad,
+		                   static_cast<int>(work.bottom) - winH - screenPad);
+		overlapsLineVertically = (nextY < lineBottom + 1 && nextY + winH > lineTop - 1);
+	}
+
+	if (overlapsLineVertically) {
+		const int rightX = (std::max)(textRect.right, textRect.left) + gapX;
+		const int leftX = textRect.left - winW - gapX;
+		if (rightX + winW <= work.right - screenPad) {
+			nextX = rightX;
+		} else if (leftX >= work.left + screenPad) {
+			nextX = leftX;
+		}
+	}
+
+	if (nextX + winW > work.right - screenPad) {
+		nextX = static_cast<int>(work.right) - winW - screenPad;
+	}
+	if (nextX < work.left + screenPad) {
+		nextX = static_cast<int>(work.left) + screenPad;
+	}
+	if (nextY + winH > work.bottom) {
+		nextY = static_cast<int>(work.bottom) - winH;
+	}
+	if (nextY < work.top) {
+		nextY = static_cast<int>(work.top);
+	}
+
+	const POINT nextPos{nextX, nextY};
 	const ULONGLONG now = ::GetTickCount64();
 	if (throttleSamePosition && hasLastCandidateWindowPos_ &&
 		lastCandidateWindowPos_.x == nextPos.x &&
@@ -1014,7 +1104,6 @@ bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, cons
 		return false;
 	}
 
-	// FIXME: where should we put the candidate window?
 	candidateWindow_->move(nextPos.x, nextPos.y);
 	hasLastCandidateWindowPos_ = true;
 	lastCandidateWindowPos_ = nextPos;
@@ -1022,7 +1111,10 @@ bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, cons
 
 	std::wostringstream log;
 	log << L"[TextService::" << reason << L"] moved left=" << nextPos.x
-		<< L" bottom=" << nextPos.y;
+		<< L" top=" << nextPos.y
+		<< L" textRect=(" << textRect.left << L"," << textRect.top
+		<< L"," << textRect.right << L"," << textRect.bottom << L")"
+		<< L" win=(" << winW << L"x" << winH << L")";
 	appendCandidateWindowLog(log.str());
 	return true;
 }
@@ -1214,6 +1306,9 @@ void TextService::refreshCandidateAppearance() {
 	if (!candidateWindow_) {
 		return;
 	}
+	if (uiStyleLoader_.reloadIfChanged(false)) {
+		candidateWindow_->setUiStyle(uiStyleLoader_.current());
+	}
 	candidateWindow_->setUseCursor(candUseCursor_);
 	candidateWindow_->setCandPerRow(candPerRow_);
 	candidateWindow_->setCandSpacing(candSpacing_);
@@ -1221,6 +1316,8 @@ void TextService::refreshCandidateAppearance() {
 	candidateWindow_->setHighlightColor(candHighlightColor_);
 	candidateWindow_->setTextColor(candTextColor_);
 	candidateWindow_->setHighlightTextColor(candHighlightTextColor_);
+	candidateWindow_->setCommentColor(candCommentColor_);
+	candidateWindow_->setCommentHighlightColor(candCommentHighlightColor_);
 	candidateWindow_->setPreeditText(effectiveInlinePreedit() ? L"" : candidatePreedit_);
 	candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
 	candidateWindow_->recalculateSize();

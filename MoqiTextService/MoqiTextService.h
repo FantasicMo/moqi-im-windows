@@ -359,6 +359,7 @@ private:
 	bool hasLastCandidateWindowPos_;
 	POINT lastCandidateWindowPos_;
 	ULONGLONG lastCandidateWindowMoveTick_;
+	CandidateUiStyleLoader uiStyleLoader_;
 	std::unique_ptr<Ime::MessageWindow> messageWindow_;
 	UINT messageTimerId_;
 	HFONT font_;

@@ -4,9 +4,12 @@
 
 #pragma once
 
+#include "MoqiUiStyle.h"
+
 #include <LibIME2/src/ComObject.h>
 #include <LibIME2/src/ImeWindow.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -71,6 +74,11 @@ public:
     void setHighlightTextColor(COLORREF color);
     void setCommentColor(COLORREF color);
     void setCommentHighlightColor(COLORREF color);
+    void setUiStyle(const CandidateUiStyle& style);
+    const CandidateUiStyle& uiStyle() const { return uiStyle_; }
+    int scaledPx(int dip) const;
+    int scaledCaretGapY() const { return scaledPx(uiStyle_.caretGapY); }
+    int scaledCaretGapX() const { return scaledPx(uiStyle_.caretGapX); }
     void syncOwner(Ime::EditSession* session);
     void recalculateSize() override;
 
@@ -81,11 +89,18 @@ protected:
 
 private:
     void onPaint();
-    void paintItem(HDC hdc, int index, int x, int y);
+    void paintItemBackground(uint32_t* pixels, int bufW, int bufH, int index, const RECT& itemRc);
+    void paintItemText(HDC hdc, int index, const RECT& itemRc);
     void itemRect(int index, RECT& rect) const;
     int itemWidth(int index) const;
     int itemTextWidth(int index) const;
     int itemCommentWidth(int index) const;
+    std::wstring formatSelKey(wchar_t key) const;
+    int windowDpi() const;
+    int frameInset() const;
+    void syncDwmFrame();
+    void ensureLabelFont();
+    void releaseLabelFont();
     int hitTestCandidate(POINT pt) const;
     void onLButtonDown(WPARAM wp, LPARAM lp);
     void onLButtonUp(WPARAM wp, LPARAM lp);
@@ -107,6 +122,8 @@ private:
     int rowSpacing_;
     int padX_;
     int padY_;
+    int itemPadX_;
+    int itemPadY_;
     int labelGap_;
     int commentGap_;
     int borderWidth_;
@@ -121,6 +138,14 @@ private:
     COLORREF highlightTextColor_;
     COLORREF commentColor_;
     COLORREF commentHighlightColor_;
+    CandidateUiStyle uiStyle_;
+    bool dwmCornerSupported_;
+    bool dwmActive_;
+    bool hasThickFrame_;
+    HFONT labelFont_;
+    LONG cachedLabelBaseHeight_;
+    std::wstring cachedLabelBaseFace_;
+    double cachedLabelScale_;
     std::wstring preedit_;
     int preeditCursor_;
     HFONT commentFont_;
