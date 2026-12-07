@@ -129,7 +129,7 @@ private:
     void updateSelectionKeys(Json::Value& msg);
     void updateMessageWindow(Json::Value& msg, Ime::EditSession* session, bool& endComposition);
 	void updateCommitString(Json::Value& msg, Ime::EditSession* session, bool suppressTerminationNotification);
-	void updateComposition(Json::Value& msg, Ime::EditSession* session, bool& endComposition);
+	void updateComposition(Json::Value& msg, Ime::EditSession* session, bool& endComposition, bool deferCandidateUi = false);
 	void updateLanguageButtons(Json::Value& msg);
 	void updatePreservedKeys(Json::Value& msg);
 	void updateKeyboardStatus(Json::Value& msg);

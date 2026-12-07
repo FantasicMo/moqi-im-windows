@@ -842,7 +842,6 @@ void TextService::createCandidateWindow(Ime::EditSession* session) {
 		else {
 			appendCandidateWindowLog(L"[TextService::createCandidateWindow] elementMgr unavailable");
 		}
-		candidateWindow_->Show(shouldShowCandidateWindowUI_ ? TRUE : FALSE);
 		if (!shouldShowCandidateWindowUI_) {
 			appendCandidateWindowLog(L"[TextService::createCandidateWindow] candidate window suppressed by UI-less host");
 		}
@@ -871,7 +870,7 @@ void TextService::destroyCandidateWindow() {
 	invalidateCandidateUiCache();
 }
 
-void TextService::updateCandidates(Ime::EditSession* session) {
+void TextService::updateCandidates(Ime::EditSession* session, int pendingCursor) {
 	if (!tsfCandidateUiEnabled()) {
 		appendCandidateWindowLog(L"[TextService::updateCandidates] skipped by process policy");
 		return;
@@ -883,14 +882,17 @@ void TextService::updateCandidates(Ime::EditSession* session) {
 	candidateWindow_->syncOwner(session);
 
 	const bool uiStyleChanged = uiStyleLoader_.reloadIfChanged(false);
-	if (uiStyleChanged) {
-		candidateWindow_->setUiStyle(uiStyleLoader_.current());
-	}
-
 	applyCandidateAppearanceNow();
 
 	const std::wstring renderedPreedit = effectiveInlinePreedit() ? L"" : candidatePreedit_;
 	const bool contentChanged = !isCandidateContentApplied(renderedPreedit);
+	bool cursorChanged = false;
+	bool dirty = uiStyleChanged || contentChanged;
+
+	candidateWindow_->beginBatchUpdate();
+	if (uiStyleChanged) {
+		candidateWindow_->setUiStyle(uiStyleLoader_.current());
+	}
 	if (contentChanged) {
 		candidateWindow_->clear();
 		candidateWindow_->setUseCursor(candUseCursor_);
@@ -908,26 +910,50 @@ void TextService::updateCandidates(Ime::EditSession* session) {
 		// the items in the candidate list should not exist the
 		// number of available keys used to select them.
 		assert(candidates_.size() <= selKeys_.size());
-		for (int i = 0; i < candidates_.size(); ++i) {
+		for (size_t i = 0; i < candidates_.size(); ++i) {
 			candidateWindow_->add(candidates_[i], selKeys_[i]);
 		}
-		candidateWindow_->recalculateSize();
-		candidateWindow_->refresh();
 		markCandidateContentApplied(renderedPreedit);
 		hasAppliedCandidateCursor_ = false;
 	}
+	if (pendingCursor >= 0 && (!hasAppliedCandidateCursor_ || appliedCandidateCursor_ != pendingCursor)) {
+		candidateWindow_->setCurrentSel(pendingCursor);
+		appliedCandidateCursor_ = pendingCursor;
+		hasAppliedCandidateCursor_ = true;
+		cursorChanged = true;
+		dirty = true;
+	}
+	if (uiStyleChanged || contentChanged ||
+		candidateWindow_->measuredWidth() <= 0 ||
+		candidateWindow_->measuredHeight() <= 0) {
+		candidateWindow_->measureLayout();
+	}
+	candidateWindow_->endBatchUpdate();
 
-	moveCandidateWindowToInputRect(session, L"updateCandidates", !uiStyleChanged && !contentChanged);
+	const int winW = candidateWindow_->measuredWidth();
+	const int winH = candidateWindow_->measuredHeight();
+	RECT curRc{};
+	candidateWindow_->rect(&curRc);
+	POINT nextPos{curRc.left, curRc.top};
+	if (computeCandidateWindowPos(session, winW, winH, L"updateCandidates", nextPos)) {
+		hasLastCandidateWindowPos_ = true;
+		lastCandidateWindowPos_ = nextPos;
+		lastCandidateWindowMoveTick_ = ::GetTickCount64();
+	}
+
+	const bool wantVisible = showingCandidates_ && shouldShowCandidateWindowUI_;
+	candidateWindow_->commitGeometryAndPaint(nextPos.x, nextPos.y, winW, winH, wantVisible, dirty);
 
 	if (showingCandidates_) {
-		candidateWindow_->Show(shouldShowCandidateWindowUI_ ? TRUE : FALSE);
 		std::wostringstream log;
-		log << L"[TextService::updateCandidates] ensured visibility should_show_ui="
-			<< boolText(shouldShowCandidateWindowUI_);
+		log << L"[TextService::updateCandidates] committed should_show_ui="
+			<< boolText(shouldShowCandidateWindowUI_)
+			<< L" rect=(" << nextPos.x << L"," << nextPos.y << L"," << winW << L"x" << winH << L")"
+			<< L" dirty=" << boolText(dirty);
 		appendCandidateWindowLog(log.str());
 	}
 
-	if (contentChanged && validCandidateListElementId_) {
+	if ((contentChanged || cursorChanged) && validCandidateListElementId_) {
 		auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
 		if (elementMgr) {
 			elementMgr->UpdateUIElement(candidateListElementId_);
@@ -936,11 +962,11 @@ void TextService::updateCandidates(Ime::EditSession* session) {
 }
 
 void TextService::updateCandidatesWindow(Ime::EditSession* session) {
-    if (!tsfCandidateUiEnabled()) {
+    if (!tsfCandidateUiEnabled() || !showingCandidates_) {
         return;
     }
     ensureCandidateWindowValid(L"updateCandidatesWindow");
-    if (candidateWindow_) {
+    if (candidateWindow_ && candidateWindow_->isVisible()) {
         candidateWindow_->syncOwner(session);
 		moveCandidateWindowToInputRect(session, L"updateCandidatesWindow", true);
     }
@@ -1000,7 +1026,8 @@ void TextService::markCandidateContentApplied(const std::wstring& renderedPreedi
 	hasAppliedCandidateContent_ = true;
 }
 
-bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, const wchar_t* reason, bool throttleSamePosition) {
+bool TextService::computeCandidateWindowPos(
+	Ime::EditSession* session, int winW, int winH, const wchar_t* reason, POINT& outPos) {
 	if (!candidateWindow_) {
 		return false;
 	}
@@ -1016,9 +1043,6 @@ bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, cons
 	}
 
 	const CandidateUiStyle& style = candidateWindow_->uiStyle();
-	int winW = 0;
-	int winH = 0;
-	candidateWindow_->size(&winW, &winH);
 
 	const POINT monitorAnchor{textRect.left, textRect.bottom};
 	HMONITOR monitor = ::MonitorFromPoint(monitorAnchor, MONITOR_DEFAULTTONEAREST);
@@ -1095,7 +1119,32 @@ bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, cons
 		nextY = static_cast<int>(work.top);
 	}
 
-	const POINT nextPos{nextX, nextY};
+	outPos = {nextX, nextY};
+	return true;
+}
+
+bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, const wchar_t* reason, bool throttleSamePosition) {
+	if (!candidateWindow_) {
+		return false;
+	}
+
+	int winW = 0;
+	int winH = 0;
+	candidateWindow_->size(&winW, &winH);
+
+	POINT nextPos{0, 0};
+	if (!computeCandidateWindowPos(session, winW, winH, reason, nextPos)) {
+		return false;
+	}
+
+	RECT curRc{};
+	candidateWindow_->rect(&curRc);
+	if (curRc.left == nextPos.x && curRc.top == nextPos.y) {
+		hasLastCandidateWindowPos_ = true;
+		lastCandidateWindowPos_ = nextPos;
+		return false;
+	}
+
 	const ULONGLONG now = ::GetTickCount64();
 	if (throttleSamePosition && hasLastCandidateWindowPos_ &&
 		lastCandidateWindowPos_.x == nextPos.x &&
@@ -1104,7 +1153,7 @@ bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, cons
 		return false;
 	}
 
-	candidateWindow_->move(nextPos.x, nextPos.y);
+	candidateWindow_->moveWindowTo(nextPos.x, nextPos.y);
 	hasLastCandidateWindowPos_ = true;
 	lastCandidateWindowPos_ = nextPos;
 	lastCandidateWindowMoveTick_ = now;
@@ -1112,15 +1161,13 @@ bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, cons
 	std::wostringstream log;
 	log << L"[TextService::" << reason << L"] moved left=" << nextPos.x
 		<< L" top=" << nextPos.y
-		<< L" textRect=(" << textRect.left << L"," << textRect.top
-		<< L"," << textRect.right << L"," << textRect.bottom << L")"
 		<< L" win=(" << winW << L"x" << winH << L")";
 	appendCandidateWindowLog(log.str());
 	return true;
 }
 
 // show candidate list window
-void TextService::showCandidates(Ime::EditSession* session) {
+void TextService::showCandidates(Ime::EditSession* session, bool deferWindowShow) {
 	if (!tsfCandidateUiEnabled()) {
 		showingCandidates_ = true;
 		pendingCandidateRecovery_ = false;
@@ -1136,13 +1183,15 @@ void TextService::showCandidates(Ime::EditSession* session) {
 	// The candidate window created should be a child window of the composition window.
 	// Please see Ime::CandidateWindow::CandidateWindow() for an example.
 	createCandidateWindow(session);
-	if (candidateWindow_) {
+	showingCandidates_ = true;
+	pendingCandidateRecovery_ = false;
+	if (!deferWindowShow && candidateWindow_) {
 		candidateWindow_->syncOwner(session);
 		candidateWindow_->Show(shouldShowCandidateWindowUI_ ? TRUE : FALSE);
 	}
-	showingCandidates_ = true;
-	pendingCandidateRecovery_ = false;
-	appendCandidateWindowLog(L"[TextService::showCandidates] shown");
+	appendCandidateWindowLog(deferWindowShow
+		? L"[TextService::showCandidates] deferred"
+		: L"[TextService::showCandidates] shown");
 }
 
 // hide candidate list window
@@ -1154,9 +1203,13 @@ void TextService::hideCandidates(bool preserveRecoveryState) {
 		return;
 	}
 	if (ensureCandidateWindowValid(L"hideCandidates")) {
-		candidateWindow_->setPreeditText(L"");
 		candidateWindow_->Show(FALSE);
+		candidateWindow_->beginBatchUpdate();
+		candidateWindow_->setPreeditText(L"");
 		candidateWindow_->clear();
+		candidateWindow_->setCurrentSel(0);
+		candidateWindow_->resetStickyWidth();
+		candidateWindow_->endBatchUpdate();
 	}
 	invalidateCandidateUiCache();
 	showingCandidates_ = false;
@@ -1296,8 +1349,11 @@ void TextService::applyCandidateAppearanceNow() {
 		messageWindow_->setFont(font_);
 	}
 	if (candidateWindow_) {
+		candidateWindow_->beginBatchUpdate();
+		candidateWindow_->resetStickyWidth();
 		candidateWindow_->setFont(font_);
 		candidateWindow_->setCommentFont(commentFont_);
+		candidateWindow_->endBatchUpdate();
 	}
 	refreshCandidateAppearance();
 }
@@ -1306,6 +1362,7 @@ void TextService::refreshCandidateAppearance() {
 	if (!candidateWindow_) {
 		return;
 	}
+	candidateWindow_->beginBatchUpdate();
 	if (uiStyleLoader_.reloadIfChanged(false)) {
 		candidateWindow_->setUiStyle(uiStyleLoader_.current());
 	}
@@ -1320,8 +1377,18 @@ void TextService::refreshCandidateAppearance() {
 	candidateWindow_->setCommentHighlightColor(candCommentHighlightColor_);
 	candidateWindow_->setPreeditText(effectiveInlinePreedit() ? L"" : candidatePreedit_);
 	candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
-	candidateWindow_->recalculateSize();
-	candidateWindow_->refresh();
+	candidateWindow_->measureLayout();
+	candidateWindow_->endBatchUpdate();
+
+	const bool wantVisible = showingCandidates_ && shouldShowCandidateWindowUI_ && candidateWindow_->isVisible();
+	RECT curRc{};
+	candidateWindow_->rect(&curRc);
+	candidateWindow_->commitGeometryAndPaint(
+		curRc.left, curRc.top,
+		candidateWindow_->measuredWidth(),
+		candidateWindow_->measuredHeight(),
+		wantVisible,
+		true);
 	refreshCandidates();
 }
 

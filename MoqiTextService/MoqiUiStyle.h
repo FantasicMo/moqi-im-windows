@@ -64,6 +64,7 @@ struct CandidateUiStyle {
     int labelGap = 8;
     int commentGap = 12;
     int minWidth = 196;
+    bool stickyWidth = true;
     int caretGapY = 10;
     int caretGapX = 8;
     bool flipAboveWhenBottomClipped = true;
@@ -90,6 +91,7 @@ struct CandidateUiStyle {
                labelGap == o.labelGap &&
                commentGap == o.commentGap &&
                minWidth == o.minWidth &&
+               stickyWidth == o.stickyWidth &&
                caretGapY == o.caretGapY &&
                caretGapX == o.caretGapX &&
                flipAboveWhenBottomClipped == o.flipAboveWhenBottomClipped &&
@@ -264,6 +266,7 @@ inline bool parseUiStyleFile(const std::wstring& path, CandidateUiStyle& outStyl
         readInt(root, "label_gap", 0, 32, style.labelGap);
         readInt(root, "comment_gap", 0, 48, style.commentGap);
         readInt(root, "min_width", 60, 640, style.minWidth);
+        readBool(root, "sticky_width", style.stickyWidth);
         readInt(root, "caret_gap_y", 0, 64, style.caretGapY);
         readInt(root, "caret_gap_x", 0, 64, style.caretGapX);
         readBool(root, "flip_above_when_bottom_clipped", style.flipAboveWhenBottomClipped);

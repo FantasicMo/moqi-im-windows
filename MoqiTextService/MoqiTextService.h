@@ -120,40 +120,68 @@ public:
 		return candFontName_;
 	}
 
-	void setCandFontName(std::wstring candFontName) {
-		candFontName_ = candFontName;
+	bool setCandFontName(std::wstring candFontName, bool applyNow = true) {
+		if (candFontName_ == candFontName) {
+			return false;
+		}
+		candFontName_ = std::move(candFontName);
 		updateFont_ = true;
-		applyCandidateAppearanceNow();
+		if (applyNow) {
+			applyCandidateAppearanceNow();
+		}
+		return true;
 	}
 
 	std::wstring candCommentFontName() const {
 		return candCommentFontName_;
 	}
 
-	void setCandCommentFontName(std::wstring candCommentFontName) {
-		candCommentFontName_ = candCommentFontName;
+	bool setCandCommentFontName(std::wstring candCommentFontName, bool applyNow = true) {
+		if (candCommentFontName_ == candCommentFontName) {
+			return false;
+		}
+		candCommentFontName_ = std::move(candCommentFontName);
 		updateFont_ = true;
-		applyCandidateAppearanceNow();
+		if (applyNow) {
+			applyCandidateAppearanceNow();
+		}
+		return true;
 	}
 
 	int candFontSize() {
 		return candFontSize_;
 	}
 
-	void setCandFontSize(int candFontSize) {
+	bool setCandFontSize(int candFontSize, bool applyNow = true) {
+		if (candFontSize_ == candFontSize) {
+			return false;
+		}
 		candFontSize_ = candFontSize;
 		updateFont_ = true;
-		applyCandidateAppearanceNow();
+		if (applyNow) {
+			applyCandidateAppearanceNow();
+		}
+		return true;
 	}
 
 	int candCommentFontSize() const {
 		return candCommentFontSize_;
 	}
 
-	void setCandCommentFontSize(int candCommentFontSize) {
+	bool setCandCommentFontSize(int candCommentFontSize, bool applyNow = true) {
+		if (candCommentFontSize_ == candCommentFontSize) {
+			return false;
+		}
 		candCommentFontSize_ = candCommentFontSize;
 		updateFont_ = true;
-		applyCandidateAppearanceNow();
+		if (applyNow) {
+			applyCandidateAppearanceNow();
+		}
+		return true;
+	}
+
+	bool hasPendingFontUpdate() const {
+		return updateFont_;
 	}
 
 	COLORREF candBackgroundColor() const {
@@ -235,13 +263,17 @@ public:
 		return !effectiveUiLess() && autoDummyAnchorCompat_;
 	}
 
-	void setInlinePreedit(bool inlinePreedit) {
+	bool setInlinePreedit(bool inlinePreedit) {
+		if (inlinePreedit_ == inlinePreedit) {
+			return false;
+		}
 		inlinePreedit_ = inlinePreedit;
 		if (candidateWindow_) {
 			candidateWindow_->setPreeditText(effectiveInlinePreedit() ? L"" : candidatePreedit_);
 			candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
 			invalidateCandidateUiCache();
 		}
+		return true;
 	}
 
 	bool autoPairQuotes() const {
@@ -260,27 +292,27 @@ public:
 		return candidatePreedit_;
 	}
 
-	void setCandidatePreedit(std::wstring preedit) {
+	void setCandidatePreedit(std::wstring preedit, bool immediate = true) {
 		if (candidatePreedit_ == preedit) {
 			return;
 		}
-		candidatePreedit_ = preedit;
+		candidatePreedit_ = std::move(preedit);
 		if (candidatePreeditCursor_ > static_cast<int>(candidatePreedit_.length())) {
 			candidatePreeditCursor_ = static_cast<int>(candidatePreedit_.length());
 		}
-		if (candidateWindow_) {
+		if (immediate && candidateWindow_) {
 			candidateWindow_->setPreeditText(effectiveInlinePreedit() ? L"" : candidatePreedit_);
 			candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
 		}
 	}
 
-	void setCandidatePreeditCursor(int cursor) {
+	void setCandidatePreeditCursor(int cursor, bool immediate = true) {
 		cursor = (std::max)(0, (std::min)(cursor, static_cast<int>(candidatePreedit_.length())));
 		if (candidatePreeditCursor_ == cursor) {
 			return;
 		}
 		candidatePreeditCursor_ = cursor;
-		if (candidateWindow_) {
+		if (immediate && candidateWindow_) {
 			candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
 		}
 	}
@@ -294,8 +326,8 @@ public:
 	}
 
 	// candidate window
-	void showCandidates(Ime::EditSession* session);
-	void updateCandidates(Ime::EditSession* session);
+	void showCandidates(Ime::EditSession* session, bool deferWindowShow = false);
+	void updateCandidates(Ime::EditSession* session, int pendingCursor = -1);
     void updateCandidatesWindow(Ime::EditSession* session);
 	void hideCandidates(bool preserveRecoveryState = false);
 	bool highlightCandidate(int index);
@@ -332,6 +364,7 @@ private:
 	void invalidateCandidateUiCache();
 	bool isCandidateContentApplied(const std::wstring& renderedPreedit) const;
 	void markCandidateContentApplied(const std::wstring& renderedPreedit);
+	bool computeCandidateWindowPos(Ime::EditSession* session, int winW, int winH, const wchar_t* reason, POINT& outPos);
 	bool moveCandidateWindowToInputRect(Ime::EditSession* session, const wchar_t* reason, bool throttleSamePosition);
 
 	bool ensureClientForCurrentProfile(const wchar_t* reason);

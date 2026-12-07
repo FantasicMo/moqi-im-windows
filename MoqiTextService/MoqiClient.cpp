@@ -610,27 +610,50 @@ bool Client::handleRpcResponse(Json::Value &msg, Ime::EditSession *session) {
 }
 
 void Client::updateUI(const Json::Value &data) {
+  bool appearanceChanged = false;
   for (auto it = data.begin(); it != data.end(); ++it) {
     const char *name = it.memberName();
     const Json::Value &value = *it;
     if (value.isString() && strcmp(name, "candFontName") == 0) {
       wstring fontName = utf8ToUtf16(value.asCString());
-      textService_->setCandFontName(fontName);
+      if (textService_->setCandFontName(std::move(fontName), false)) {
+        appearanceChanged = true;
+      }
     } else if (value.isString() && strcmp(name, "candCommentFontName") == 0) {
       wstring fontName = utf8ToUtf16(value.asCString());
-      textService_->setCandCommentFontName(fontName);
+      if (textService_->setCandCommentFontName(std::move(fontName), false)) {
+        appearanceChanged = true;
+      }
     } else if (value.isInt() && strcmp(name, "candFontSize") == 0) {
-      textService_->setCandFontSize(value.asInt());
+      if (textService_->setCandFontSize(value.asInt(), false)) {
+        appearanceChanged = true;
+      }
     } else if (value.isInt() && strcmp(name, "candCommentFontSize") == 0) {
-      textService_->setCandCommentFontSize(value.asInt());
+      if (textService_->setCandCommentFontSize(value.asInt(), false)) {
+        appearanceChanged = true;
+      }
     } else if (value.isInt() && strcmp(name, "candPerRow") == 0) {
-      textService_->setCandPerRow(value.asInt());
+      const int v = value.asInt();
+      if (textService_->candPerRow() != v) {
+        textService_->setCandPerRow(v);
+        appearanceChanged = true;
+      }
     } else if (value.isInt() && strcmp(name, "candSpacing") == 0) {
-      textService_->setCandSpacing(value.asInt());
+      const int v = value.asInt();
+      if (textService_->candSpacing() != v) {
+        textService_->setCandSpacing(v);
+        appearanceChanged = true;
+      }
     } else if (value.isBool() && strcmp(name, "candUseCursor") == 0) {
-      textService_->setCandUseCursor(value.asBool());
+      const bool v = value.asBool();
+      if (textService_->candUseCursor() != v) {
+        textService_->setCandUseCursor(v);
+        appearanceChanged = true;
+      }
     } else if (value.isBool() && strcmp(name, "inlinePreedit") == 0) {
-      textService_->setInlinePreedit(value.asBool());
+      if (textService_->setInlinePreedit(value.asBool())) {
+        appearanceChanged = true;
+      }
     } else if (value.isBool() && strcmp(name, "autoPairQuotes") == 0) {
       textService_->setAutoPairQuotes(value.asBool());
     } else if (value.isArray() && strcmp(name, "autoPairRules") == 0) {
@@ -652,38 +675,55 @@ void Client::updateUI(const Json::Value &data) {
       autoPairRules_ = std::move(rules);
     } else if (value.isString() && strcmp(name, "candBackgroundColor") == 0) {
       COLORREF color = textService_->candBackgroundColor();
-      if (parseHexColor(value.asCString(), color)) {
+      if (parseHexColor(value.asCString(), color) &&
+          color != textService_->candBackgroundColor()) {
         textService_->setCandBackgroundColor(color);
+        appearanceChanged = true;
       }
     } else if (value.isString() && strcmp(name, "candHighlightColor") == 0) {
       COLORREF color = textService_->candHighlightColor();
-      if (parseHexColor(value.asCString(), color)) {
+      if (parseHexColor(value.asCString(), color) &&
+          color != textService_->candHighlightColor()) {
         textService_->setCandHighlightColor(color);
+        appearanceChanged = true;
       }
     } else if (value.isString() && strcmp(name, "candTextColor") == 0) {
       COLORREF color = textService_->candTextColor();
-      if (parseHexColor(value.asCString(), color)) {
+      if (parseHexColor(value.asCString(), color) &&
+          color != textService_->candTextColor()) {
         textService_->setCandTextColor(color);
+        appearanceChanged = true;
       }
     } else if (value.isString() && strcmp(name, "candHighlightTextColor") == 0) {
       COLORREF color = textService_->candHighlightTextColor();
-      if (parseHexColor(value.asCString(), color)) {
+      if (parseHexColor(value.asCString(), color) &&
+          color != textService_->candHighlightTextColor()) {
         textService_->setCandHighlightTextColor(color);
+        appearanceChanged = true;
       }
     } else if (value.isString() && strcmp(name, "candCommentColor") == 0) {
       COLORREF color = textService_->candCommentColor();
-      if (parseHexColor(value.asCString(), color)) {
+      if (parseHexColor(value.asCString(), color) &&
+          color != textService_->candCommentColor()) {
         textService_->setCandCommentColor(color);
+        appearanceChanged = true;
       }
     } else if (value.isString() && strcmp(name, "candCommentHighlightColor") == 0) {
       COLORREF color = textService_->candCommentHighlightColor();
-      if (parseHexColor(value.asCString(), color)) {
+      if (parseHexColor(value.asCString(), color) &&
+          color != textService_->candCommentHighlightColor()) {
         textService_->setCandCommentHighlightColor(color);
+        appearanceChanged = true;
       }
     }
   }
-  textService_->applyCandidateAppearanceNow();
-  textService_->refreshCandidateAppearance();
+  if (appearanceChanged) {
+    const bool hadFontUpdate = textService_->hasPendingFontUpdate();
+    textService_->applyCandidateAppearanceNow();
+    if (!hadFontUpdate) {
+      textService_->refreshCandidateAppearance();
+    }
+  }
 }
 
 void Client::updateSelectionKeys(Json::Value &msg) {
@@ -754,7 +794,7 @@ void Client::updateCommitString(Json::Value &msg, Ime::EditSession *session,
       }
       // FIXME: update the position of candidate and message window when the
       // composition string is changed.
-      if (textService_->hasCandidateWindow()) {
+      if (!suppressTerminationNotification && textService_->hasCandidateWindow()) {
         textService_->updateCandidatesWindow(session);
       }
       if (textService_->messageWindow_ != nullptr) {
@@ -772,7 +812,7 @@ void Client::updateCommitString(Json::Value &msg, Ime::EditSession *session,
 }
 
 void Client::updateComposition(Json::Value &msg, Ime::EditSession *session,
-                               bool &endComposition) {
+                               bool &endComposition, bool deferCandidateUi) {
   const auto &compositionStringVal = msg["compositionString"];
   bool emptyComposition = false;
   bool hasCompositionString = false;
@@ -781,7 +821,7 @@ void Client::updateComposition(Json::Value &msg, Ime::EditSession *session,
     // composition buffer
     compositionString = utf8ToUtf16(compositionStringVal.asCString());
     hasCompositionString = true;
-    textService_->setCandidatePreedit(compositionString);
+    textService_->setCandidatePreedit(compositionString, !deferCandidateUi);
     if (!textService_->effectiveInlinePreedit()) {
       emptyComposition = compositionString.empty();
       if (!compositionString.empty()) {
@@ -792,10 +832,12 @@ void Client::updateComposition(Json::Value &msg, Ime::EditSession *session,
         // but leave it visually empty because the preedit is rendered
         // externally in the candidate window.
         textService_->setCompositionString(session, L"", 0);
-        textService_->showCandidates(session);
-        textService_->updateCandidates(session);
+        if (!deferCandidateUi) {
+          textService_->showCandidates(session, true);
+          textService_->updateCandidates(session);
+        }
       }
-      if (textService_->hasCandidateWindow() && compositionString.empty()) {
+      if (!deferCandidateUi && textService_->hasCandidateWindow() && compositionString.empty()) {
         textService_->updateCandidatesWindow(session);
       }
       if (textService_->messageWindow_ != nullptr) {
@@ -808,7 +850,7 @@ void Client::updateComposition(Json::Value &msg, Ime::EditSession *session,
       }
     } else {
       if (compositionString.empty()) {
-        textService_->setCandidatePreedit(L"");
+        textService_->setCandidatePreedit(L"", !deferCandidateUi);
         emptyComposition = true;
         if (textService_->isComposing() && !textService_->showingCandidates()) {
           // when the composition buffer is empty and we are not showing the
@@ -834,9 +876,9 @@ void Client::updateComposition(Json::Value &msg, Ime::EditSession *session,
                                              compositionString.length());
         }
       }
-      // FIXME: update the position of candidate and message window when the
-      // composition string is changed.
-      if (textService_->hasCandidateWindow()) {
+      // Update the position of candidate window immediately only when
+      // updateCandidateList() is not about to run right after this call.
+      if (!deferCandidateUi && textService_->hasCandidateWindow()) {
         textService_->updateCandidatesWindow(session);
       }
       if (textService_->messageWindow_ != nullptr) {
@@ -856,7 +898,7 @@ void Client::updateComposition(Json::Value &msg, Ime::EditSession *session,
     }
     const int fixedCursorPos =
         utf16CursorFromCodePointCursor(compositionString, compositionCursor);
-    textService_->setCandidatePreeditCursor(fixedCursorPos);
+    textService_->setCandidatePreeditCursor(fixedCursorPos, !deferCandidateUi);
     if (textService_->effectiveInlinePreedit() && !emptyComposition) {
       if (!textService_->isComposing()) {
         textService_->startComposition(session->context());
@@ -983,18 +1025,25 @@ void Client::updateStatus(Json::Value &msg, Ime::EditSession *session) {
         msg["compositionString"].isString() &&
         !utf8ToUtf16(msg["compositionString"].asCString()).empty();
 
-    // Fixed-length schemas may commit current code and immediately start the
-    // next composition in the same response, e.g. "ggtts" -> commit "五笔"
-    // while leaving "s" active. In that case, update the new composition
-    // first, then bind the candidate list to that new composition.
+    const bool willUpdateCandidates =
+        msg["candidateEntries"].isArray() ||
+        msg["candidateList"].isArray() ||
+        msg["showCandidates"].isBool();
+
+    // Update composition before candidates whenever composition is non-empty so
+    // inputRect() and external preedit are already fresh during the single atomic
+    // candidate geometry & paint pass (eliminating double-moves per keystroke).
     if (hasCommitString && hasNonEmptyComposition) {
       updateCommitString(msg, session, true);
-      updateComposition(msg, session, endComposition);
+      updateComposition(msg, session, endComposition, willUpdateCandidates);
+      updateCandidateList(msg, session);
+    } else if (!hasCommitString && hasNonEmptyComposition) {
+      updateComposition(msg, session, endComposition, willUpdateCandidates);
       updateCandidateList(msg, session);
     } else {
       updateCandidateList(msg, session);
       updateCommitString(msg, session, false);
-      updateComposition(msg, session, endComposition);
+      updateComposition(msg, session, endComposition, false);
     }
   }
 
@@ -1059,31 +1108,57 @@ void Client::updateCandidateList(Json::Value &msg, Ime::EditSession *session) {
       (!hasExplicitShowCandidates || !explicitShowCandidates);
   const bool shouldShowCandidates = explicitShowCandidates || shouldRestoreCandidates;
 
-  if (shouldShowCandidates) {
+  const bool incomingNonEmptyPreedit =
+      msg["compositionString"].isString()
+          ? !utf8ToUtf16(msg["compositionString"].asCString()).empty()
+          : !textService_->candidatePreedit().empty();
+  const bool hasExternalPreedit =
+      !textService_->effectiveInlinePreedit() && incomingNonEmptyPreedit;
+
+  const auto &candidateCursorVal = msg["candidateCursor"];
+  const int incomingCursor =
+      candidateCursorVal.isInt() ? candidateCursorVal.asInt() : -1;
+
+  const bool shouldHideForPayload =
+      hasCandidatePayload && !hasExternalPreedit &&
+      (!hasVisibleCandidates ||
+       (hasExplicitShowCandidates && !explicitShowCandidates &&
+        !shouldRestoreCandidates));
+
+  if (shouldHideForPayload) {
+    textService_->hideCandidates();
+    return;
+  }
+
+  if ((shouldShowCandidates || hasExternalPreedit) && hasCandidatePayload &&
+      (hasVisibleCandidates || hasExternalPreedit)) {
     // start composition if we are not composing.
     // this is required to correctly position the candidate window
     if (!textService_->isComposing()) {
       textService_->startComposition(session->context());
     }
-    textService_->showCandidates(session);
+    // Defer showing the HWND until updateCandidates() measures, positions,
+    // selects cursor, and paints the final frame in one atomic step.
+    textService_->showCandidates(session, true);
+    textService_->updateCandidates(session, incomingCursor);
+    return;
+  }
+
+  if (shouldShowCandidates || hasExternalPreedit) {
+    if (!textService_->isComposing()) {
+      textService_->startComposition(session->context());
+    }
+    textService_->showCandidates(session, false);
   }
 
   if (hasCandidatePayload) {
-    textService_->updateCandidates(session);
-    if (!hasVisibleCandidates ||
-        (hasExplicitShowCandidates && !explicitShowCandidates && !shouldRestoreCandidates)) {
-      textService_->hideCandidates();
-    }
-  } else if (hasExplicitShowCandidates && !explicitShowCandidates) {
+    textService_->updateCandidates(session, incomingCursor);
+  } else if (hasExplicitShowCandidates && !explicitShowCandidates &&
+             !hasExternalPreedit) {
     textService_->hideCandidates();
-  }
-
-  const auto &candidateCursorVal = msg["candidateCursor"];
-  if (candidateCursorVal.isInt()) {
-    if (textService_->hasCandidateWindow()) {
-      if (textService_->setCandidateCursor(candidateCursorVal.asInt())) {
-        textService_->refreshCandidates();
-      }
+  } else if (incomingCursor >= 0 && textService_->hasCandidateWindow()) {
+    if (textService_->setCandidateCursor(incomingCursor)) {
+      textService_->refreshCandidates();
     }
   }
 }

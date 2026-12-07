@@ -80,6 +80,14 @@ public:
     int scaledCaretGapY() const { return scaledPx(uiStyle_.caretGapY); }
     int scaledCaretGapX() const { return scaledPx(uiStyle_.caretGapX); }
     void syncOwner(Ime::EditSession* session);
+    void beginBatchUpdate();
+    void endBatchUpdate();
+    void measureLayout();
+    int measuredWidth() const { return measuredWidth_; }
+    int measuredHeight() const { return measuredHeight_; }
+    void resetStickyWidth() { sessionStickyWidth_ = 0; }
+    void moveWindowTo(int x, int y);
+    void commitGeometryAndPaint(int x, int y, int width, int height, bool showWindow, bool contentDirty);
     void recalculateSize() override;
 
 protected:
@@ -108,7 +116,9 @@ private:
     void onMouseLeave();
     void onMouseWheel(WPARAM wp, LPARAM lp);
     void paintPreeditCursor(HDC hdc, const RECT& preeditRc);
-    void applyWindowShape();
+    void applyWindowShape(bool redraw = false);
+    void releaseBackBuffer();
+    bool ensureBackBuffer(HDC refDc, int width, int height);
 
 private:
     BOOL shown_;
@@ -142,6 +152,21 @@ private:
     bool dwmCornerSupported_;
     bool dwmActive_;
     bool hasThickFrame_;
+    bool dwmStateInitialized_;
+    BOOL cachedDwmDarkMode_;
+    DWORD cachedDwmCornerPref_;
+    DWORD cachedDwmBorderAttr_;
+    bool cachedDwmShadow_;
+    int batchDepth_;
+    int measuredWidth_;
+    int measuredHeight_;
+    int sessionStickyWidth_;
+    HDC backDc_;
+    HBITMAP backBmp_;
+    HGDIOBJ backOldBmp_;
+    uint32_t* backPixels_;
+    int backW_;
+    int backH_;
     HFONT labelFont_;
     LONG cachedLabelBaseHeight_;
     std::wstring cachedLabelBaseFace_;

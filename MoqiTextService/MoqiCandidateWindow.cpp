@@ -220,26 +220,45 @@ void drawRoundedRectAA(
     const BYTE sg = GetGValue(strokeColor);
     const BYTE sb = GetBValue(strokeColor);
     const bool hasStroke = (strokeWidth > 0.05f && strokeAlpha > 0.001f);
+    const float strokeInset = hasStroke ? (strokeWidth + 1.0f) : 1.0f;
+    const float flatHalfH = hy - (std::max)(r, strokeInset) - 1.0f;
+    const bool canFastFill = drawFill && fillAlpha >= 0.999f && flatHalfH > 0.0f;
+    const uint32_t fillPacked = packBgra(fr, fg, fb, 0xFF);
+    const int fastInnerL = (std::max)(minX, static_cast<int>(std::ceil(x0 + strokeInset)));
+    const int fastInnerR = (std::min)(maxX, static_cast<int>(std::floor(x1 - strokeInset)) - 1);
+
+    auto shadePixel = [&](uint32_t& dst, float px, float py) {
+        const float d = roundedRectSdf(px, py, cx, cy, hx, hy, r);
+        if (d >= 0.75f) {
+            return;
+        }
+        const float cov = clampVal(0.5f - d, 0.0f, 1.0f);
+        if (drawFill && fillAlpha > 0.001f) {
+            blendPixel(dst, fr, fg, fb, cov * fillAlpha);
+        }
+        if (hasStroke) {
+            const float innerCov = clampVal(0.5f - (d + strokeWidth), 0.0f, 1.0f);
+            const float ring = (std::max)(0.0f, cov - innerCov);
+            if (ring > 0.001f) {
+                blendPixel(dst, sr, sg, sb, ring * strokeAlpha);
+            }
+        }
+    };
 
     for (int y = minY; y <= maxY; ++y) {
         uint32_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(bufW);
         const float py = static_cast<float>(y) + 0.5f;
-        for (int x = minX; x <= maxX; ++x) {
-            const float px = static_cast<float>(x) + 0.5f;
-            const float d = roundedRectSdf(px, py, cx, cy, hx, hy, r);
-            if (d >= 0.75f) {
-                continue;
+        if (canFastFill && fastInnerL <= fastInnerR && std::fabs(py - cy) <= flatHalfH) {
+            for (int x = minX; x < fastInnerL; ++x) {
+                shadePixel(row[x], static_cast<float>(x) + 0.5f, py);
             }
-            const float cov = clampVal(0.5f - d, 0.0f, 1.0f);
-            if (drawFill && fillAlpha > 0.001f) {
-                blendPixel(row[x], fr, fg, fb, cov * fillAlpha);
+            std::fill_n(row + fastInnerL, static_cast<size_t>(fastInnerR - fastInnerL + 1), fillPacked);
+            for (int x = fastInnerR + 1; x <= maxX; ++x) {
+                shadePixel(row[x], static_cast<float>(x) + 0.5f, py);
             }
-            if (hasStroke) {
-                const float innerCov = clampVal(0.5f - (d + strokeWidth), 0.0f, 1.0f);
-                const float ring = (std::max)(0.0f, cov - innerCov);
-                if (ring > 0.001f) {
-                    blendPixel(row[x], sr, sg, sb, ring * strokeAlpha);
-                }
+        } else {
+            for (int x = minX; x <= maxX; ++x) {
+                shadePixel(row[x], static_cast<float>(x) + 0.5f, py);
             }
         }
     }
@@ -467,17 +486,32 @@ CandidateWindow::CandidateWindow(Ime::TextService* service, Ime::EditSession* se
       dwmCornerSupported_(false),
       dwmActive_(false),
       hasThickFrame_(false),
+      dwmStateInitialized_(false),
+      cachedDwmDarkMode_(FALSE),
+      cachedDwmCornerPref_(0),
+      cachedDwmBorderAttr_(0),
+      cachedDwmShadow_(false),
+      batchDepth_(0),
+      measuredWidth_(0),
+      measuredHeight_(0),
+      sessionStickyWidth_(0),
+      backDc_(nullptr),
+      backBmp_(nullptr),
+      backOldBmp_(nullptr),
+      backPixels_(nullptr),
+      backW_(0),
+      backH_(0),
       labelFont_(nullptr),
       cachedLabelBaseHeight_(0),
       cachedLabelBaseFace_(),
       cachedLabelScale_(0.0),
       preeditCursor_(0),
+      commentFont_(nullptr),
       currentSel_(0),
       pressedSel_(-1),
       draggingWindow_(false),
       trackingMouse_(false),
-      useCursor_(false),
-      commentFont_(nullptr) {
+      useCursor_(false) {
     margin_ = 0;
 
     const HWND rawOwner = resolveCandidateOwnerWindow(session);
@@ -509,7 +543,69 @@ CandidateWindow::CandidateWindow(Ime::TextService* service, Ime::EditSession* se
 }
 
 CandidateWindow::~CandidateWindow(void) {
+    releaseBackBuffer();
     releaseLabelFont();
+}
+
+void CandidateWindow::releaseBackBuffer() {
+    if (backDc_) {
+        if (backOldBmp_) {
+            ::SelectObject(backDc_, backOldBmp_);
+            backOldBmp_ = nullptr;
+        }
+        if (backBmp_) {
+            ::DeleteObject(backBmp_);
+            backBmp_ = nullptr;
+        }
+        ::DeleteDC(backDc_);
+        backDc_ = nullptr;
+    } else if (backBmp_) {
+        ::DeleteObject(backBmp_);
+        backBmp_ = nullptr;
+    }
+    backPixels_ = nullptr;
+    backW_ = 0;
+    backH_ = 0;
+}
+
+bool CandidateWindow::ensureBackBuffer(HDC refDc, int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    if (backDc_ && backBmp_ && backPixels_ && backW_ == width && backH_ == height) {
+        return true;
+    }
+    releaseBackBuffer();
+
+    HDC memdc = ::CreateCompatibleDC(refDc);
+    if (!memdc) {
+        return false;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height; // top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* dibBits = nullptr;
+    HBITMAP membmp = ::CreateDIBSection(memdc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+    if (!membmp || !dibBits) {
+        if (membmp) {
+            ::DeleteObject(membmp);
+        }
+        ::DeleteDC(memdc);
+        return false;
+    }
+
+    backDc_ = memdc;
+    backBmp_ = membmp;
+    backOldBmp_ = ::SelectObject(backDc_, backBmp_);
+    backPixels_ = static_cast<uint32_t*>(dibBits);
+    backW_ = width;
+    backH_ = height;
+    return true;
 }
 
 void CandidateWindow::releaseLabelFont() {
@@ -594,10 +690,13 @@ void CandidateWindow::syncDwmFrame() {
         return;
     }
 
+    const bool wasDwmActive = dwmActive_;
     dwmActive_ = true;
 
-    // Clear any legacy Win10 HRGN clip so DWM renders anti-aliased rounded corners & drop shadow.
-    ::SetWindowRgn(hwnd_, nullptr, FALSE);
+    // Clear any legacy Win10 HRGN clip once so DWM renders anti-aliased rounded corners & drop shadow.
+    if (!dwmStateInitialized_ || !wasDwmActive) {
+        ::SetWindowRgn(hwnd_, nullptr, FALSE);
+    }
 
     const bool wantThickFrame = uiStyle_.shadow || uiStyle_.borderColor.mode != UiColorMode::None;
     const LONG_PTR curStyle = ::GetWindowLongPtrW(hwnd_, GWL_STYLE);
@@ -610,7 +709,10 @@ void CandidateWindow::syncDwmFrame() {
     hasThickFrame_ = wantThickFrame;
 
     const BOOL darkMode = isDarkColor(backgroundColor_) ? TRUE : FALSE;
-    dwm.setAttr(hwnd_, kDwmwaUseImmersiveDarkMode, &darkMode, sizeof(darkMode));
+    if (!dwmStateInitialized_ || cachedDwmDarkMode_ != darkMode) {
+        dwm.setAttr(hwnd_, kDwmwaUseImmersiveDarkMode, &darkMode, sizeof(darkMode));
+        cachedDwmDarkMode_ = darkMode;
+    }
 
     DWORD cornerPref = kDwmwcpRound;
     switch (uiStyle_.cornerStyle) {
@@ -625,7 +727,10 @@ void CandidateWindow::syncDwmFrame() {
         cornerPref = kDwmwcpRound;
         break;
     }
-    dwm.setAttr(hwnd_, kDwmwaWindowCornerPreference, &cornerPref, sizeof(cornerPref));
+    if (!dwmStateInitialized_ || cachedDwmCornerPref_ != cornerPref) {
+        dwm.setAttr(hwnd_, kDwmwaWindowCornerPreference, &cornerPref, sizeof(cornerPref));
+        cachedDwmCornerPref_ = cornerPref;
+    }
 
     DWORD borderAttr = kDwmwaColorNone;
     if (uiStyle_.borderColor.mode == UiColorMode::None || uiStyle_.borderWidth <= 0) {
@@ -635,12 +740,18 @@ void CandidateWindow::syncDwmFrame() {
     } else {
         borderAttr = static_cast<DWORD>(resolveAutoBorderColor(backgroundColor_));
     }
-    dwm.setAttr(hwnd_, kDwmwaBorderColor, &borderAttr, sizeof(borderAttr));
+    if (!dwmStateInitialized_ || cachedDwmBorderAttr_ != borderAttr) {
+        dwm.setAttr(hwnd_, kDwmwaBorderColor, &borderAttr, sizeof(borderAttr));
+        cachedDwmBorderAttr_ = borderAttr;
+    }
 
-    if (dwm.extendFrame) {
+    if (dwm.extendFrame && (!dwmStateInitialized_ || cachedDwmShadow_ != uiStyle_.shadow)) {
         const DwmMargins margins = uiStyle_.shadow ? DwmMargins{1, 1, 1, 1} : DwmMargins{0, 0, 0, 0};
         dwm.extendFrame(hwnd_, &margins);
+        cachedDwmShadow_ = uiStyle_.shadow;
     }
+
+    dwmStateInitialized_ = true;
 
     if (frameChanged) {
         ::SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
@@ -665,21 +776,34 @@ STDMETHODIMP CandidateWindow::GetGUID(GUID* pguid) {
 }
 
 STDMETHODIMP CandidateWindow::Show(BOOL bShow) {
-    shown_ = bShow;
-    {
-        std::wostringstream log;
-        log << L"[CandidateWindow::Show] bShow=" << bShow
-            << L" hwnd=" << hwnd_
-            << L" owner=" << reinterpret_cast<HWND>(::GetWindowLongPtr(hwnd_, GWLP_HWNDPARENT))
-            << L" gw_owner=" << ::GetWindow(hwnd_, GW_OWNER);
-        appendCandidateWindowLog(log.str());
-    }
-    if (shown_) {
-        show();
-        enforceCandidateWindowTopmost(hwnd_, true, L"Show(TRUE)");
+    const bool wantShow = (bShow != FALSE);
+    const bool wasShown = (shown_ != FALSE);
+    const bool currentlyVisible = hwnd_ && (::IsWindowVisible(hwnd_) != FALSE);
+    shown_ = wantShow ? TRUE : FALSE;
+
+    if (wantShow) {
+        if (!currentlyVisible) {
+            {
+                std::wostringstream log;
+                log << L"[CandidateWindow::Show] bShow=1 hwnd=" << hwnd_
+                    << L" owner=" << reinterpret_cast<HWND>(::GetWindowLongPtr(hwnd_, GWLP_HWNDPARENT))
+                    << L" gw_owner=" << ::GetWindow(hwnd_, GW_OWNER);
+                appendCandidateWindowLog(log.str());
+            }
+            enforceCandidateWindowTopmost(hwnd_, true, L"Show(TRUE)");
+            if (hwnd_) {
+                ::RedrawWindow(hwnd_, nullptr, nullptr,
+                               RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+            }
+        } else if ((::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+            enforceCandidateWindowTopmost(hwnd_, false, L"Show(TRUE).topmost");
+        }
     } else {
-        hide();
-        logCandidateWindowState(L"[CandidateWindow::hide.state]", hwnd_);
+        sessionStickyWidth_ = 0;
+        if (wasShown || currentlyVisible) {
+            hide();
+            logCandidateWindowState(L"[CandidateWindow::hide.state]", hwnd_);
+        }
     }
     return S_OK;
 }
@@ -782,11 +906,24 @@ void CandidateWindow::clear() {
     }
 }
 
+void CandidateWindow::beginBatchUpdate() {
+    ++batchDepth_;
+}
+
+void CandidateWindow::endBatchUpdate() {
+    if (batchDepth_ > 0) {
+        --batchDepth_;
+    }
+}
+
 void CandidateWindow::setCandPerRow(int n) {
     n = (std::max)(1, n);
     if (candPerRow_ != n) {
         candPerRow_ = n;
-        recalculateSize();
+        sessionStickyWidth_ = 0;
+        if (batchDepth_ == 0) {
+            recalculateSize();
+        }
     }
 }
 
@@ -794,9 +931,12 @@ void CandidateWindow::setCandSpacing(int spacing) {
     spacing = (std::max)(0, spacing);
     if (candSpacing_ != spacing) {
         candSpacing_ = spacing;
-        recalculateSize();
-        if (isVisible()) {
-            ::InvalidateRect(hwnd_, NULL, FALSE);
+        sessionStickyWidth_ = 0;
+        if (batchDepth_ == 0) {
+            recalculateSize();
+            if (isVisible()) {
+                ::InvalidateRect(hwnd_, NULL, FALSE);
+            }
         }
     }
 }
@@ -811,16 +951,19 @@ void CandidateWindow::setCurrentSel(int sel) {
     }
     if (currentSel_ != sel) {
         currentSel_ = sel;
-        if (isVisible()) {
-            ::InvalidateRect(hwnd_, NULL, FALSE);
+        if (batchDepth_ == 0 && isVisible()) {
+            ::RedrawWindow(hwnd_, nullptr, nullptr,
+                           RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
         }
     }
 }
 
 void CandidateWindow::setUseCursor(bool use) {
-    useCursor_ = use;
-    if (isVisible()) {
-        ::InvalidateRect(hwnd_, NULL, FALSE);
+    if (useCursor_ != use) {
+        useCursor_ = use;
+        if (batchDepth_ == 0 && isVisible()) {
+            ::InvalidateRect(hwnd_, NULL, FALSE);
+        }
     }
 }
 
@@ -830,9 +973,11 @@ void CandidateWindow::setPreeditText(std::wstring text) {
         if (preeditCursor_ > static_cast<int>(preedit_.length())) {
             preeditCursor_ = static_cast<int>(preedit_.length());
         }
-        recalculateSize();
-        if (isVisible()) {
-            ::InvalidateRect(hwnd_, NULL, FALSE);
+        if (batchDepth_ == 0) {
+            recalculateSize();
+            if (isVisible()) {
+                ::InvalidateRect(hwnd_, NULL, FALSE);
+            }
         }
     }
 }
@@ -841,7 +986,7 @@ void CandidateWindow::setPreeditCursor(int cursor) {
     cursor = (std::max)(0, (std::min)(cursor, static_cast<int>(preedit_.length())));
     if (preeditCursor_ != cursor) {
         preeditCursor_ = cursor;
-        if (isVisible() && !preedit_.empty()) {
+        if (batchDepth_ == 0 && isVisible() && !preedit_.empty()) {
             ::InvalidateRect(hwnd_, NULL, FALSE);
         }
     }
@@ -850,9 +995,12 @@ void CandidateWindow::setPreeditCursor(int cursor) {
 void CandidateWindow::setCommentFont(HFONT font) {
     if (commentFont_ != font) {
         commentFont_ = font;
-        recalculateSize();
-        if (isVisible()) {
-            ::InvalidateRect(hwnd_, NULL, FALSE);
+        sessionStickyWidth_ = 0;
+        if (batchDepth_ == 0) {
+            recalculateSize();
+            if (isVisible()) {
+                ::InvalidateRect(hwnd_, NULL, FALSE);
+            }
         }
     }
 }
@@ -861,7 +1009,7 @@ void CandidateWindow::setBackgroundColor(COLORREF color) {
     if (backgroundColor_ != color) {
         backgroundColor_ = color;
         syncDwmFrame();
-        if (isVisible()) {
+        if (batchDepth_ == 0 && isVisible()) {
             ::InvalidateRect(hwnd_, NULL, FALSE);
         }
     }
@@ -870,7 +1018,7 @@ void CandidateWindow::setBackgroundColor(COLORREF color) {
 void CandidateWindow::setHighlightColor(COLORREF color) {
     if (highlightColor_ != color) {
         highlightColor_ = color;
-        if (isVisible()) {
+        if (batchDepth_ == 0 && isVisible()) {
             ::InvalidateRect(hwnd_, NULL, FALSE);
         }
     }
@@ -879,7 +1027,7 @@ void CandidateWindow::setHighlightColor(COLORREF color) {
 void CandidateWindow::setTextColor(COLORREF color) {
     if (textColor_ != color) {
         textColor_ = color;
-        if (isVisible()) {
+        if (batchDepth_ == 0 && isVisible()) {
             ::InvalidateRect(hwnd_, NULL, FALSE);
         }
     }
@@ -888,7 +1036,7 @@ void CandidateWindow::setTextColor(COLORREF color) {
 void CandidateWindow::setHighlightTextColor(COLORREF color) {
     if (highlightTextColor_ != color) {
         highlightTextColor_ = color;
-        if (isVisible()) {
+        if (batchDepth_ == 0 && isVisible()) {
             ::InvalidateRect(hwnd_, NULL, FALSE);
         }
     }
@@ -897,7 +1045,7 @@ void CandidateWindow::setHighlightTextColor(COLORREF color) {
 void CandidateWindow::setCommentColor(COLORREF color) {
     if (commentColor_ != color) {
         commentColor_ = color;
-        if (isVisible()) {
+        if (batchDepth_ == 0 && isVisible()) {
             ::InvalidateRect(hwnd_, NULL, FALSE);
         }
     }
@@ -906,7 +1054,7 @@ void CandidateWindow::setCommentColor(COLORREF color) {
 void CandidateWindow::setCommentHighlightColor(COLORREF color) {
     if (commentHighlightColor_ != color) {
         commentHighlightColor_ = color;
-        if (isVisible()) {
+        if (batchDepth_ == 0 && isVisible()) {
             ::InvalidateRect(hwnd_, NULL, FALSE);
         }
     }
@@ -917,10 +1065,13 @@ void CandidateWindow::setUiStyle(const CandidateUiStyle& style) {
         return;
     }
     uiStyle_ = style;
+    sessionStickyWidth_ = 0;
     syncDwmFrame();
-    recalculateSize();
-    if (isVisible()) {
-        ::InvalidateRect(hwnd_, NULL, FALSE);
+    if (batchDepth_ == 0) {
+        recalculateSize();
+        if (isVisible()) {
+            ::InvalidateRect(hwnd_, NULL, FALSE);
+        }
     }
 }
 
@@ -956,8 +1107,11 @@ void CandidateWindow::syncOwner(Ime::EditSession* session) {
         ownerUpdated = ownerError == 0;
     }
 
-    if (shown_) {
-        enforceCandidateWindowTopmost(hwnd_, true, L"syncOwner");
+    if (shown_ && ::IsWindowVisible(hwnd_)) {
+        const bool isTopmost = (::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (ownerUpdated || !isTopmost) {
+            enforceCandidateWindowTopmost(hwnd_, false, L"syncOwner");
+        }
     }
 
     std::wostringstream log;
@@ -975,7 +1129,7 @@ void CandidateWindow::syncOwner(Ime::EditSession* session) {
     logCandidateWindowState(L"[CandidateWindow::syncOwner.state]", hwnd_);
 }
 
-void CandidateWindow::recalculateSize() {
+void CandidateWindow::measureLayout() {
     padX_ = scaledPx(uiStyle_.paddingX);
     padY_ = scaledPx(uiStyle_.paddingY);
     itemPadX_ = scaledPx(uiStyle_.itemPaddingX);
@@ -1000,6 +1154,10 @@ void CandidateWindow::recalculateSize() {
         break;
     }
 
+    if (items_.empty() || currentSel_ < 0 || currentSel_ >= static_cast<int>(items_.size())) {
+        currentSel_ = 0;
+    }
+
     const int inset = frameInset();
     if (items_.empty() && preedit_.empty()) {
         selKeyWidth_ = 0;
@@ -1008,8 +1166,9 @@ void CandidateWindow::recalculateSize() {
         itemHeight_ = 0;
         preeditHeight_ = 0;
         contentTop_ = inset + padY_;
-        resize(padX_ * 2 + inset * 2, padY_ * 2 + inset * 2);
-        applyWindowShape();
+        measuredWidth_ = padX_ * 2 + inset * 2;
+        measuredHeight_ = padY_ * 2 + inset * 2;
+        sessionStickyWidth_ = 0;
         return;
     }
 
@@ -1108,7 +1267,18 @@ void CandidateWindow::recalculateSize() {
         candidateContentWidth = (std::max)(candidateContentWidth, rowWidth);
     }
     const int contentWidth = (std::max)(candidateContentWidth, preeditWidth);
-    const int width = (std::max)(minWidth_, padX_ * 2 + contentWidth) + inset * 2;
+    int width = (std::max)(minWidth_, padX_ * 2 + contentWidth) + inset * 2;
+    if (uiStyle_.stickyWidth && candPerRow_ == 1 && !items_.empty()) {
+        const int shrinkThreshold = scaledPx(120);
+        if (width >= sessionStickyWidth_ || (sessionStickyWidth_ - width) > shrinkThreshold) {
+            sessionStickyWidth_ = width;
+        } else {
+            width = sessionStickyWidth_;
+        }
+    } else {
+        sessionStickyWidth_ = 0;
+    }
+
     int contentHeight = rows * itemHeight_ + (std::max)(0, rows - 1) * rowSpacing_;
     if (!preedit_.empty()) {
         contentTop_ = inset + padY_ + preeditHeight_ + preeditGap_;
@@ -1117,15 +1287,114 @@ void CandidateWindow::recalculateSize() {
         contentTop_ = inset + padY_;
     }
     const int height = padY_ * 2 + contentHeight + inset * 2;
-    resize(width, height);
-    applyWindowShape();
+    measuredWidth_ = width;
+    measuredHeight_ = height;
 
     std::wostringstream log;
-    log << L"[CandidateWindow::recalculateSize] items=" << items_.size()
+    log << L"[CandidateWindow::measureLayout] items=" << items_.size()
         << L" width=" << width << L" height=" << height
         << L" perRow=" << candPerRow_
         << L" dpi=" << windowDpi();
     appendCandidateWindowLog(log.str());
+}
+
+void CandidateWindow::recalculateSize() {
+    measureLayout();
+    if (batchDepth_ > 0 || !hwnd_ || measuredWidth_ <= 0 || measuredHeight_ <= 0) {
+        return;
+    }
+    RECT curRc{};
+    ::GetWindowRect(hwnd_, &curRc);
+    const int curW = curRc.right - curRc.left;
+    const int curH = curRc.bottom - curRc.top;
+    if (curW != measuredWidth_ || curH != measuredHeight_) {
+        ::SetWindowPos(hwnd_, nullptr, 0, 0, measuredWidth_, measuredHeight_,
+                       SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                           SWP_DEFERERASE | SWP_NOCOPYBITS);
+        if (!dwmActive_) {
+            applyWindowShape(false);
+        }
+    }
+}
+
+void CandidateWindow::moveWindowTo(int x, int y) {
+    if (!hwnd_) {
+        return;
+    }
+    RECT curRc{};
+    ::GetWindowRect(hwnd_, &curRc);
+    if (curRc.left == x && curRc.top == y) {
+        return;
+    }
+    ::SetWindowPos(hwnd_, nullptr, x, y, 0, 0,
+                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+void CandidateWindow::commitGeometryAndPaint(
+    int x, int y, int width, int height, bool showWindow, bool contentDirty) {
+    if (!hwnd_ || width <= 0 || height <= 0) {
+        return;
+    }
+
+    RECT curRc{};
+    ::GetWindowRect(hwnd_, &curRc);
+    const int curW = curRc.right - curRc.left;
+    const int curH = curRc.bottom - curRc.top;
+    const bool posChanged = (curRc.left != x || curRc.top != y);
+    const bool sizeChanged = (curW != width || curH != height);
+    const bool currentlyVisible = (::IsWindowVisible(hwnd_) != FALSE);
+
+    if (!showWindow) {
+        if (posChanged || sizeChanged) {
+            UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW;
+            if (!posChanged) flags |= SWP_NOMOVE;
+            if (!sizeChanged) flags |= SWP_NOSIZE;
+            ::SetWindowPos(hwnd_, nullptr, x, y, width, height, flags);
+            if (sizeChanged && !dwmActive_) {
+                applyWindowShape(false);
+            }
+        }
+        if (currentlyVisible || shown_) {
+            Show(FALSE);
+        }
+        return;
+    }
+
+    shown_ = TRUE;
+    if (!currentlyVisible) {
+        if (posChanged || sizeChanged) {
+            UINT prepFlags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW;
+            if (!posChanged) prepFlags |= SWP_NOMOVE;
+            if (!sizeChanged) prepFlags |= SWP_NOSIZE;
+            ::SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width, height, prepFlags);
+            if (sizeChanged && !dwmActive_) {
+                applyWindowShape(false);
+            }
+        }
+        ::SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ::RedrawWindow(hwnd_, nullptr, nullptr,
+                       RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+        return;
+    }
+
+    const bool isTopmost = (::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    if (posChanged || sizeChanged || !isTopmost) {
+        UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if (isTopmost) flags |= SWP_NOZORDER;
+        if (!posChanged) flags |= SWP_NOMOVE;
+        if (!sizeChanged) flags |= SWP_NOSIZE;
+        if (sizeChanged) flags |= (SWP_DEFERERASE | SWP_NOCOPYBITS);
+        ::SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width, height, flags);
+        if (sizeChanged && !dwmActive_) {
+            applyWindowShape(false);
+        }
+    }
+
+    if (contentDirty || sizeChanged) {
+        ::RedrawWindow(hwnd_, nullptr, nullptr,
+                       RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+    }
 }
 
 LRESULT CandidateWindow::wndProc(UINT msg, WPARAM wp, LPARAM lp) {
@@ -1183,29 +1452,13 @@ void CandidateWindow::onPaint() {
         return;
     }
 
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down DIB
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* dibBits = nullptr;
-    HDC memdc = ::CreateCompatibleDC(hdc);
-    HBITMAP membmp = ::CreateDIBSection(memdc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
-    if (!membmp || !dibBits) {
-        if (membmp) {
-            ::DeleteObject(membmp);
-        }
-        if (memdc) {
-            ::DeleteDC(memdc);
-        }
+    if (!ensureBackBuffer(hdc, w, h)) {
         EndPaint(hwnd_, &ps);
         return;
     }
 
-    auto* pixels = static_cast<uint32_t*>(dibBits);
+    HDC memdc = backDc_;
+    uint32_t* pixels = backPixels_;
     const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
     const uint32_t bgPacked = packBgra(
         GetRValue(backgroundColor_),
@@ -1268,7 +1521,6 @@ void CandidateWindow::onPaint() {
             static_cast<float>(borderWidth_), borderCol, 1.0f);
     }
 
-    HGDIOBJ oldBitmap = ::SelectObject(memdc, membmp);
     HGDIOBJ oldFont = ::SelectObject(memdc, font_);
     ::SetBkMode(memdc, TRANSPARENT);
 
@@ -1303,9 +1555,6 @@ void CandidateWindow::onPaint() {
     ::BitBlt(hdc, 0, 0, w, h, memdc, 0, 0, SRCCOPY);
 
     ::SelectObject(memdc, oldFont);
-    ::SelectObject(memdc, oldBitmap);
-    ::DeleteObject(membmp);
-    ::DeleteDC(memdc);
     EndPaint(hwnd_, &ps);
 }
 
@@ -1538,7 +1787,7 @@ int CandidateWindow::itemCommentWidth(int index) const {
     return commentWidth_;
 }
 
-void CandidateWindow::applyWindowShape() {
+void CandidateWindow::applyWindowShape(bool redraw) {
     if (!hwnd_) {
         return;
     }
@@ -1552,15 +1801,16 @@ void CandidateWindow::applyWindowShape() {
         return;
     }
 
+    const BOOL bRedraw = redraw ? TRUE : FALSE;
     if (borderRadius_ <= 0) {
-        ::SetWindowRgn(hwnd_, nullptr, TRUE);
+        ::SetWindowRgn(hwnd_, nullptr, bRedraw);
         return;
     }
 
     HRGN region = ::CreateRoundRectRgn(
         rc.left, rc.top, rc.right + 1, rc.bottom + 1,
         borderRadius_ * 2, borderRadius_ * 2);
-    ::SetWindowRgn(hwnd_, region, TRUE);
+    ::SetWindowRgn(hwnd_, region, bRedraw);
 }
 
 } // namespace Moqi
