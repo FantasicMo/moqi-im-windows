@@ -642,6 +642,9 @@ void TextService::onKillThreadFocus() {
 		<< L" pending_candidate_recovery=" << boolText(pendingCandidateRecovery_)
 		<< L" " << foregroundWindowSummary();
 	logDebug(log.str());
+	if (showingCandidates_ && !shouldShowCandidateWindowUI_) {
+		hideCandidates(true);
+	}
 }
 
 // virtual
@@ -957,18 +960,63 @@ bool TextService::ensureCandidateWindowValid(const wchar_t* reason) {
 	log << L"[TextService::" << reason << L"] candidate window hwnd invalid; recreating";
 	appendCandidateWindowLog(log.str());
 
-	if (validCandidateListElementId_) {
-		auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
-		if (elementMgr) {
-			elementMgr->EndUIElement(candidateListElementId_);
-		}
-		candidateListElementId_ = 0;
-		validCandidateListElementId_ = false;
-	}
+	endCandidateUiElement(reason);
 
 	candidateWindow_ = nullptr;
 	invalidateCandidateUiCache();
 	return false;
+}
+
+void TextService::beginCandidateUiElement(const wchar_t* reason) {
+	if (!candidateWindow_ || validCandidateListElementId_) {
+		return;
+	}
+	const wchar_t* tag = reason ? reason : L"unknown";
+	shouldShowCandidateWindowUI_ = !effectiveUiLess();
+	auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
+	if (elementMgr) {
+		BOOL pbShow = shouldShowCandidateWindowUI_ ? TRUE : FALSE;
+		const HRESULT hr = elementMgr->BeginUIElement(candidateWindow_, &pbShow, &candidateListElementId_);
+		if (hr == S_OK) {
+			validCandidateListElementId_ = true;
+			shouldShowCandidateWindowUI_ = !effectiveUiLess() && pbShow != FALSE;
+			std::wostringstream log;
+			log << L"[TextService::" << tag << L"] BeginUIElement success pbShow=" << pbShow
+				<< L" elementId=" << candidateListElementId_;
+			appendCandidateWindowLog(log.str());
+		}
+		else {
+			validCandidateListElementId_ = false;
+			candidateListElementId_ = 0;
+			std::wostringstream log;
+			log << L"[TextService::" << tag << L"] BeginUIElement failed hr=0x"
+				<< std::hex << static_cast<unsigned long>(hr);
+			appendCandidateWindowLog(log.str());
+		}
+	}
+	else {
+		appendCandidateWindowLog(std::wstring(L"[TextService::") + tag + L"] elementMgr unavailable");
+	}
+	if (!shouldShowCandidateWindowUI_) {
+		appendCandidateWindowLog(std::wstring(L"[TextService::") + tag + L"] candidate window suppressed by UI-less host");
+	}
+}
+
+void TextService::endCandidateUiElement(const wchar_t* reason) {
+	if (!validCandidateListElementId_) {
+		return;
+	}
+	const wchar_t* tag = reason ? reason : L"unknown";
+	const DWORD endedId = candidateListElementId_;
+	candidateListElementId_ = 0;
+	validCandidateListElementId_ = false;
+	auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
+	if (elementMgr) {
+		elementMgr->EndUIElement(endedId);
+	}
+	std::wostringstream log;
+	log << L"[TextService::" << tag << L"] EndUIElement elementId=" << endedId;
+	appendCandidateWindowLog(log.str());
 }
 
 void TextService::createCandidateWindow(Ime::EditSession* session) {
@@ -998,39 +1046,11 @@ void TextService::createCandidateWindow(Ime::EditSession* session) {
 		candidateWindow_->setPreeditText(effectiveInlinePreedit() ? L"" : candidatePreedit_);
 		candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
 		candidateWindow_->endBatchUpdate();
-		auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
-		if (elementMgr) {
-			BOOL pbShow = shouldShowCandidateWindowUI_ ? TRUE : FALSE;
-			if (validCandidateListElementId_ =
-				(elementMgr->BeginUIElement(candidateWindow_, &pbShow, &candidateListElementId_) == S_OK)) {
-				shouldShowCandidateWindowUI_ = !effectiveUiLess() && pbShow != FALSE;
-				std::wostringstream log;
-				log << L"[TextService::createCandidateWindow] BeginUIElement success pbShow=" << pbShow
-					<< L" elementId=" << candidateListElementId_;
-				appendCandidateWindowLog(log.str());
-			}
-			else {
-				appendCandidateWindowLog(L"[TextService::createCandidateWindow] BeginUIElement failed");
-			}
-		}
-		else {
-			appendCandidateWindowLog(L"[TextService::createCandidateWindow] elementMgr unavailable");
-		}
-		if (!shouldShowCandidateWindowUI_) {
-			appendCandidateWindowLog(L"[TextService::createCandidateWindow] candidate window suppressed by UI-less host");
-		}
 	}
 }
 
 void TextService::destroyCandidateWindow() {
-	if (validCandidateListElementId_) {
-		auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
-		if (elementMgr) {
-			elementMgr->EndUIElement(candidateListElementId_);
-		}
-		candidateListElementId_ = 0;
-		validCandidateListElementId_ = false;
-	}
+	endCandidateUiElement(L"destroyCandidateWindow");
 	if (candidateWindow_) {
 		candidateWindow_->setPreeditText(L"");
 		candidateWindow_->Show(FALSE);
@@ -1124,6 +1144,12 @@ void TextService::updateCandidates(Ime::EditSession* session, int pendingCursor)
 		lastCandidateWindowMoveTick_ = ::GetTickCount64();
 	}
 
+	bool uiElementJustBegun = false;
+	if (showingCandidates_ && !validCandidateListElementId_) {
+		beginCandidateUiElement(L"updateCandidates");
+		uiElementJustBegun = validCandidateListElementId_;
+	}
+
 	const bool wantVisible = showingCandidates_ && shouldShowCandidateWindowUI_;
 	candidateWindow_->commitGeometryAndPaint(nextPos.x, nextPos.y, winW, winH, wantVisible, dirty);
 
@@ -1136,7 +1162,7 @@ void TextService::updateCandidates(Ime::EditSession* session, int pendingCursor)
 		appendCandidateWindowLog(log.str());
 	}
 
-	if ((contentChanged || cursorChanged) && validCandidateListElementId_) {
+	if ((uiElementJustBegun || contentChanged || cursorChanged) && validCandidateListElementId_) {
 		auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
 		if (elementMgr) {
 			elementMgr->UpdateUIElement(candidateListElementId_);
@@ -1404,6 +1430,7 @@ void TextService::showCandidates(Ime::EditSession* session, bool deferWindowShow
 	showingCandidates_ = true;
 	pendingCandidateRecovery_ = false;
 	if (!deferWindowShow && candidateWindow_) {
+		beginCandidateUiElement(L"showCandidates");
 		candidateWindow_->syncOwner(session);
 		candidateWindow_->Show(shouldShowCandidateWindowUI_ ? TRUE : FALSE);
 	}
@@ -1415,6 +1442,7 @@ void TextService::showCandidates(Ime::EditSession* session, bool deferWindowShow
 // hide candidate list window
 void TextService::hideCandidates(bool preserveRecoveryState) {
 	if (!tsfCandidateUiEnabled()) {
+		endCandidateUiElement(L"hideCandidates");
 		showingCandidates_ = false;
 		pendingCandidateRecovery_ = preserveRecoveryState;
 		appendCandidateWindowLog(L"[TextService::hideCandidates] skipped by process policy");
@@ -1429,6 +1457,7 @@ void TextService::hideCandidates(bool preserveRecoveryState) {
 		candidateWindow_->resetStickyWidth();
 		candidateWindow_->endBatchUpdate();
 	}
+	endCandidateUiElement(L"hideCandidates");
 	invalidateCandidateUiCache();
 	showingCandidates_ = false;
 	pendingCandidateRecovery_ = preserveRecoveryState;
@@ -1672,7 +1701,7 @@ void TextService::applyUiLessOverrideState() {
 	if (candidateWindow_) {
 		candidateWindow_->setPreeditText(effectiveInlinePreedit() ? L"" : candidatePreedit_);
 		candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
-		candidateWindow_->Show(shouldShowCandidateWindowUI_ ? TRUE : FALSE);
+		candidateWindow_->Show((showingCandidates_ && shouldShowCandidateWindowUI_) ? TRUE : FALSE);
 	}
 	if (effectiveUiLess()) {
 		hideMessage();

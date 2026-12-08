@@ -356,6 +356,8 @@ private:
 
 	void createCandidateWindow(Ime::EditSession* session);
 	void destroyCandidateWindow();
+	void beginCandidateUiElement(const wchar_t* reason);
+	void endCandidateUiElement(const wchar_t* reason);
 	bool ensureCandidateWindowValid(const wchar_t* reason);
 	int candFontHeight(int dpi) const;
 	int candCommentFontHeight(int dpi) const;

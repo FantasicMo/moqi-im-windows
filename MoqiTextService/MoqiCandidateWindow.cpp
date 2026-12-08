@@ -866,7 +866,10 @@ STDMETHODIMP CandidateWindow::GetSelection(UINT* puIndex) {
     if (!puIndex) {
         return E_INVALIDARG;
     }
-    assert(currentSel_ >= 0);
+    if (items_.empty() || currentSel_ < 0 || currentSel_ >= static_cast<int>(items_.size())) {
+        *puIndex = 0;
+        return S_OK;
+    }
     *puIndex = static_cast<UINT>(currentSel_);
     return S_OK;
 }
