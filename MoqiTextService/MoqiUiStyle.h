@@ -55,6 +55,7 @@ struct CandidateUiStyle {
     UiColorSpec labelColor{UiColorMode::Auto, RGB(142, 142, 147)};
     UiColorSpec highlightLabelColor{UiColorMode::Auto, RGB(232, 236, 245)};
     double labelScale = 0.88;
+    double fontScale = 1.0;
     bool commentAlignRight = true;
     int paddingX = 7;
     int paddingY = 7;
@@ -82,6 +83,7 @@ struct CandidateUiStyle {
                labelColor == o.labelColor &&
                highlightLabelColor == o.highlightLabelColor &&
                std::fabs(labelScale - o.labelScale) < 0.001 &&
+               std::fabs(fontScale - o.fontScale) < 0.001 &&
                commentAlignRight == o.commentAlignRight &&
                paddingX == o.paddingX &&
                paddingY == o.paddingY &&
@@ -257,6 +259,7 @@ inline bool parseUiStyleFile(const std::wstring& path, CandidateUiStyle& outStyl
             parseColorSpec(root["highlight_label_color"], false, style.highlightLabelColor);
         }
         readDouble(root, "label_scale", 0.60, 1.15, style.labelScale);
+        readDouble(root, "font_scale", 0.50, 2.00, style.fontScale);
         readBool(root, "comment_align_right", style.commentAlignRight);
         readInt(root, "padding_x", 0, 32, style.paddingX);
         readInt(root, "padding_y", 0, 32, style.paddingY);

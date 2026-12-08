@@ -336,6 +336,7 @@ public:
 
 	void refreshCandidates();
 	bool setCandidateCursor(int cursor);
+	void onCandidateWindowDpiChanged(int dpi);
 	bool hasCandidateWindow() const {
 		return candidateWindow_ != nullptr;
 	}
@@ -356,15 +357,17 @@ private:
 	void createCandidateWindow(Ime::EditSession* session);
 	void destroyCandidateWindow();
 	bool ensureCandidateWindowValid(const wchar_t* reason);
-	int candFontHeight();
-	int candCommentFontHeight();
-	void applyCandidateAppearanceNow();
+	int candFontHeight(int dpi) const;
+	int candCommentFontHeight(int dpi) const;
+	int resolveTargetDpi(Ime::EditSession* session, const POINT* anchorPt) const;
+	bool syncCandidateDpi(Ime::EditSession* session, const POINT* anchorPt, bool deferRefresh = true);
+	void applyCandidateAppearanceNow(bool deferRefresh = false);
 	void refreshCandidateAppearance();
 	void applyUiLessOverrideState();
 	void invalidateCandidateUiCache();
 	bool isCandidateContentApplied(const std::wstring& renderedPreedit) const;
 	void markCandidateContentApplied(const std::wstring& renderedPreedit);
-	bool computeCandidateWindowPos(Ime::EditSession* session, int winW, int winH, const wchar_t* reason, POINT& outPos);
+	bool computeCandidateWindowPos(Ime::EditSession* session, int winW, int winH, const wchar_t* reason, POINT& outPos, const RECT* prequeriedTextRect = nullptr);
 	bool moveCandidateWindowToInputRect(Ime::EditSession* session, const wchar_t* reason, bool throttleSamePosition);
 
 	bool ensureClientForCurrentProfile(const wchar_t* reason);
@@ -397,6 +400,8 @@ private:
 	UINT messageTimerId_;
 	HFONT font_;
 	HFONT commentFont_;
+	int currentFontDpi_;
+	double appliedFontScale_;
 	bool updateFont_;
 	int candPerRow_;
 	int candSpacing_;

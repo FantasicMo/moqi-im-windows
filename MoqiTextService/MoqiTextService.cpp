@@ -31,6 +31,7 @@
 #include <Shellapi.h>
 #include <sys/stat.h>
 #include <cwctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -47,6 +48,172 @@ std::wstring timestampNow();
 std::wstring formatDebugLogLine(const std::wstring& message);
 constexpr wchar_t kDefaultCommentFontFace[] = L"Consolas";
 constexpr ULONGLONG kCandidateWindowMoveThrottleMs = 50;
+
+// Dynamic DPI API helpers (no static link to shcore.lib; safe on Win7~Win11, 32/64-bit)
+constexpr int kDpiAwarenessUnaware = 0;
+constexpr int kDpiAwarenessSystemAware = 1;
+constexpr int kDpiAwarenessPerMonitorAware = 2;
+constexpr int kMdtEffectiveDpi = 0;
+
+using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
+using FnGetDpiForSystem = UINT(WINAPI*)();
+using FnGetWindowDpiAwarenessContext = HANDLE(WINAPI*)(HWND);
+using FnGetAwarenessFromDpiAwarenessContext = int(WINAPI*)(HANDLE);
+using FnGetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+
+struct User32DpiApi {
+	FnGetDpiForWindow getDpiForWindow = nullptr;
+	FnGetDpiForSystem getDpiForSystem = nullptr;
+	FnGetWindowDpiAwarenessContext getWindowDpiAwarenessContext = nullptr;
+	FnGetAwarenessFromDpiAwarenessContext getAwarenessFromDpiAwarenessContext = nullptr;
+
+	static const User32DpiApi& instance() {
+		static const User32DpiApi api = []() {
+			User32DpiApi out;
+			if (HMODULE user32 = ::GetModuleHandleW(L"user32.dll")) {
+				out.getDpiForWindow = reinterpret_cast<FnGetDpiForWindow>(
+					::GetProcAddress(user32, "GetDpiForWindow"));
+				out.getDpiForSystem = reinterpret_cast<FnGetDpiForSystem>(
+					::GetProcAddress(user32, "GetDpiForSystem"));
+				out.getWindowDpiAwarenessContext = reinterpret_cast<FnGetWindowDpiAwarenessContext>(
+					::GetProcAddress(user32, "GetWindowDpiAwarenessContext"));
+				out.getAwarenessFromDpiAwarenessContext = reinterpret_cast<FnGetAwarenessFromDpiAwarenessContext>(
+					::GetProcAddress(user32, "GetAwarenessFromDpiAwarenessContext"));
+			}
+			return out;
+		}();
+		return api;
+	}
+};
+
+inline bool isValidDpi(UINT dpi) {
+	return dpi >= 48 && dpi <= 480;
+}
+
+int querySystemFallbackDpi() {
+	const auto& api = User32DpiApi::instance();
+	if (api.getDpiForSystem) {
+		const UINT dpi = api.getDpiForSystem();
+		if (isValidDpi(dpi)) {
+			return static_cast<int>(dpi);
+		}
+	}
+	int dpi = 96;
+	HDC hdc = ::GetDC(NULL);
+	if (hdc) {
+		const int cap = ::GetDeviceCaps(hdc, LOGPIXELSY);
+		if (cap >= 48 && cap <= 480) {
+			dpi = cap;
+		}
+		::ReleaseDC(NULL, hdc);
+	}
+	return dpi;
+}
+
+int queryMonitorDpi(HMONITOR monitor) {
+	if (!monitor) {
+		return 0;
+	}
+	static const FnGetDpiForMonitor fnGetDpiForMonitor = []() -> FnGetDpiForMonitor {
+		HMODULE shcore = ::GetModuleHandleW(L"shcore.dll");
+		if (!shcore) {
+			shcore = ::LoadLibraryW(L"shcore.dll");
+		}
+		return shcore
+			? reinterpret_cast<FnGetDpiForMonitor>(::GetProcAddress(shcore, "GetDpiForMonitor"))
+			: nullptr;
+	}();
+	if (fnGetDpiForMonitor) {
+		UINT dpiX = 0;
+		UINT dpiY = 0;
+		if (SUCCEEDED(fnGetDpiForMonitor(monitor, kMdtEffectiveDpi, &dpiX, &dpiY))) {
+			const UINT chosen = isValidDpi(dpiY) ? dpiY : dpiX;
+			if (isValidDpi(chosen)) {
+				return static_cast<int>(chosen);
+			}
+		}
+	}
+	return 0;
+}
+
+int queryWindowAwareness(HWND hwnd) {
+	if (!hwnd) {
+		return -1;
+	}
+	const auto& api = User32DpiApi::instance();
+	if (api.getWindowDpiAwarenessContext && api.getAwarenessFromDpiAwarenessContext) {
+		HANDLE ctx = api.getWindowDpiAwarenessContext(hwnd);
+		if (ctx) {
+			return api.getAwarenessFromDpiAwarenessContext(ctx);
+		}
+	}
+	return -1;
+}
+
+HWND resolveSessionOwnerWindow(Ime::EditSession* session) {
+	HWND hwnd = nullptr;
+	if (session) {
+		if (ITfContext* context = session->context()) {
+			ITfContextView* view = nullptr;
+			if (SUCCEEDED(context->GetActiveView(&view)) && view) {
+				view->GetWnd(&hwnd);
+				view->Release();
+			}
+		}
+	}
+	if (!hwnd) {
+		hwnd = ::GetFocus();
+	}
+	if (!hwnd) {
+		hwnd = ::GetForegroundWindow();
+	}
+	return hwnd;
+}
+
+int queryEffectiveDpi(HWND candidateHwnd, HWND ownerHwnd, const POINT* anchorPt) {
+	const auto& api = User32DpiApi::instance();
+	HWND probeHwnd = candidateHwnd ? candidateHwnd : ownerHwnd;
+	const int awareness = queryWindowAwareness(probeHwnd);
+
+	// 1. DPI-unaware windows are bitmap-scaled by DWM from 96 DPI.
+	if (awareness == kDpiAwarenessUnaware) {
+		return 96;
+	}
+
+	// 2. System-DPI-aware windows are bitmap-scaled by DWM relative to their process system DPI.
+	if (awareness == kDpiAwarenessSystemAware) {
+		if (api.getDpiForWindow && probeHwnd) {
+			const UINT winDpi = api.getDpiForWindow(probeHwnd);
+			if (isValidDpi(winDpi)) {
+				return static_cast<int>(winDpi);
+			}
+		}
+		return querySystemFallbackDpi();
+	}
+
+	// 3. Per-Monitor-aware (v1/v2) or legacy OS: resolve directly from the target monitor.
+	if (anchorPt) {
+		HMONITOR mon = ::MonitorFromPoint(*anchorPt, MONITOR_DEFAULTTONEAREST);
+		const int monDpi = queryMonitorDpi(mon);
+		if (monDpi > 0) {
+			return monDpi;
+		}
+	}
+	if (ownerHwnd) {
+		HMONITOR mon = ::MonitorFromWindow(ownerHwnd, MONITOR_DEFAULTTONEAREST);
+		const int monDpi = queryMonitorDpi(mon);
+		if (monDpi > 0) {
+			return monDpi;
+		}
+	}
+	if (api.getDpiForWindow && candidateHwnd) {
+		const UINT winDpi = api.getDpiForWindow(candidateHwnd);
+		if (isValidDpi(winDpi)) {
+			return static_cast<int>(winDpi);
+		}
+	}
+	return querySystemFallbackDpi();
+}
 
 bool callClientFilterKeyDown(Client* client, Ime::KeyEvent& keyEvent, bool& sehCaught) {
 	sehCaught = false;
@@ -344,6 +511,8 @@ TextService::TextService(ImeModule* module):
 	hasLastCandidateWindowPos_(false),
 	lastCandidateWindowPos_{0, 0},
 	lastCandidateWindowMoveTick_(0),
+	currentFontDpi_(querySystemFallbackDpi()),
+	appliedFontScale_(1.0),
 	updateFont_(false),
 	candPerRow_(1),
 	candSpacing_(20),
@@ -369,10 +538,12 @@ TextService::TextService(ImeModule* module):
 	font_ = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 	LOGFONT lf;
 	GetObject(font_, sizeof(lf), &lf);
-	lf.lfHeight = candFontHeight(); // FIXME: make this configurable
+	lf.lfHeight = candFontHeight(currentFontDpi_);
+	lf.lfWidth = 0;
 	lf.lfWeight = FW_NORMAL;
 	font_ = CreateFontIndirect(&lf);
-	lf.lfHeight = candCommentFontHeight();
+	lf.lfHeight = candCommentFontHeight(currentFontDpi_);
+	lf.lfWidth = 0;
 	const std::wstring& commentFontName =
 		candCommentFontName_.empty() ? std::wstring(kDefaultCommentFontFace) : candCommentFontName_;
 	wcsncpy_s(lf.lfFaceName, _countof(lf.lfFaceName), commentFontName.c_str(), _TRUNCATE);
@@ -813,7 +984,9 @@ void TextService::createCandidateWindow(Ime::EditSession* session) {
 		candidateWindow_->Release();  // decrease ref count caused by new
 
 		uiStyleLoader_.reloadIfChanged(true);
+		candidateWindow_->beginBatchUpdate();
 		candidateWindow_->setUiStyle(uiStyleLoader_.current());
+		syncCandidateDpi(session, nullptr, true);
 		candidateWindow_->setFont(font_);
 		candidateWindow_->setCommentFont(commentFont_);
 		candidateWindow_->setBackgroundColor(candBackgroundColor_);
@@ -824,6 +997,7 @@ void TextService::createCandidateWindow(Ime::EditSession* session) {
 		candidateWindow_->setCommentHighlightColor(candCommentHighlightColor_);
 		candidateWindow_->setPreeditText(effectiveInlinePreedit() ? L"" : candidatePreedit_);
 		candidateWindow_->setPreeditCursor(effectiveInlinePreedit() ? 0 : candidatePreeditCursor_);
+		candidateWindow_->endBatchUpdate();
 		auto elementMgr = Ime::ComPtr<ITfUIElementMgr>::queryFrom(threadMgr());
 		if (elementMgr) {
 			BOOL pbShow = shouldShowCandidateWindowUI_ ? TRUE : FALSE;
@@ -882,12 +1056,19 @@ void TextService::updateCandidates(Ime::EditSession* session, int pendingCursor)
 	candidateWindow_->syncOwner(session);
 
 	const bool uiStyleChanged = uiStyleLoader_.reloadIfChanged(false);
-	applyCandidateAppearanceNow();
+	RECT prequeriedTextRect{};
+	const bool hasTextRect = inputRect(session, &prequeriedTextRect);
+	const POINT anchorPt{prequeriedTextRect.left, prequeriedTextRect.bottom};
+	const bool dpiOrScaleChanged = syncCandidateDpi(session, hasTextRect ? &anchorPt : nullptr, true);
+	const bool fontUpdated = updateFont_;
+	if (updateFont_) {
+		applyCandidateAppearanceNow(true);
+	}
 
 	const std::wstring renderedPreedit = effectiveInlinePreedit() ? L"" : candidatePreedit_;
 	const bool contentChanged = !isCandidateContentApplied(renderedPreedit);
 	bool cursorChanged = false;
-	bool dirty = uiStyleChanged || contentChanged;
+	bool dirty = uiStyleChanged || dpiOrScaleChanged || fontUpdated || contentChanged;
 
 	candidateWindow_->beginBatchUpdate();
 	if (uiStyleChanged) {
@@ -923,7 +1104,7 @@ void TextService::updateCandidates(Ime::EditSession* session, int pendingCursor)
 		cursorChanged = true;
 		dirty = true;
 	}
-	if (uiStyleChanged || contentChanged ||
+	if (uiStyleChanged || dpiOrScaleChanged || fontUpdated || contentChanged ||
 		candidateWindow_->measuredWidth() <= 0 ||
 		candidateWindow_->measuredHeight() <= 0) {
 		candidateWindow_->measureLayout();
@@ -935,7 +1116,9 @@ void TextService::updateCandidates(Ime::EditSession* session, int pendingCursor)
 	RECT curRc{};
 	candidateWindow_->rect(&curRc);
 	POINT nextPos{curRc.left, curRc.top};
-	if (computeCandidateWindowPos(session, winW, winH, L"updateCandidates", nextPos)) {
+	if (computeCandidateWindowPos(
+			session, winW, winH, L"updateCandidates", nextPos,
+			hasTextRect ? &prequeriedTextRect : nullptr)) {
 		hasLastCandidateWindowPos_ = true;
 		lastCandidateWindowPos_ = nextPos;
 		lastCandidateWindowMoveTick_ = ::GetTickCount64();
@@ -1027,14 +1210,16 @@ void TextService::markCandidateContentApplied(const std::wstring& renderedPreedi
 }
 
 bool TextService::computeCandidateWindowPos(
-	Ime::EditSession* session, int winW, int winH, const wchar_t* reason, POINT& outPos) {
+	Ime::EditSession* session, int winW, int winH, const wchar_t* reason, POINT& outPos, const RECT* prequeriedTextRect) {
 	if (!candidateWindow_) {
 		return false;
 	}
 
-	RECT textRect;
-	// get the position of composition area from TSF
-	if (!inputRect(session, &textRect)) {
+	RECT textRect{};
+	if (prequeriedTextRect) {
+		textRect = *prequeriedTextRect;
+	} else if (!inputRect(session, &textRect)) {
+		// get the position of composition area from TSF
 		std::wstring tag = L"[TextService::";
 		tag += reason;
 		tag += L"] inputRect unavailable";
@@ -1128,13 +1313,46 @@ bool TextService::moveCandidateWindowToInputRect(Ime::EditSession* session, cons
 		return false;
 	}
 
-	int winW = 0;
-	int winH = 0;
-	candidateWindow_->size(&winW, &winH);
+	RECT textRect{};
+	if (!inputRect(session, &textRect)) {
+		std::wstring tag = L"[TextService::";
+		tag += reason;
+		tag += L"] inputRect unavailable";
+		appendCandidateWindowLog(tag);
+		return false;
+	}
+
+	const POINT anchorPt{textRect.left, textRect.bottom};
+	const bool dpiChanged = syncCandidateDpi(session, &anchorPt, true);
+	if (dpiChanged) {
+		candidateWindow_->beginBatchUpdate();
+		candidateWindow_->measureLayout();
+		candidateWindow_->endBatchUpdate();
+	}
+
+	int winW = dpiChanged ? candidateWindow_->measuredWidth() : 0;
+	int winH = dpiChanged ? candidateWindow_->measuredHeight() : 0;
+	if (winW <= 0 || winH <= 0) {
+		candidateWindow_->size(&winW, &winH);
+	}
 
 	POINT nextPos{0, 0};
-	if (!computeCandidateWindowPos(session, winW, winH, reason, nextPos)) {
+	if (!computeCandidateWindowPos(session, winW, winH, reason, nextPos, &textRect)) {
 		return false;
+	}
+
+	if (dpiChanged) {
+		const bool wantVisible = showingCandidates_ && shouldShowCandidateWindowUI_ && candidateWindow_->isVisible();
+		candidateWindow_->commitGeometryAndPaint(nextPos.x, nextPos.y, winW, winH, wantVisible, true);
+		hasLastCandidateWindowPos_ = true;
+		lastCandidateWindowPos_ = nextPos;
+		lastCandidateWindowMoveTick_ = ::GetTickCount64();
+		std::wostringstream log;
+		log << L"[TextService::" << reason << L"] dpi_rescaled dpi=" << currentFontDpi_
+			<< L" left=" << nextPos.x << L" top=" << nextPos.y
+			<< L" win=(" << winW << L"x" << winH << L")";
+		appendCandidateWindowLog(log.str());
+		return true;
 	}
 
 	RECT curRc{};
@@ -1229,19 +1447,23 @@ void TextService::showMessage(Ime::EditSession* session, std::wstring message, i
 
 	// remove previous message if there's any
 	hideMessage();
+	int x = 0, y = 0;
+	bool hasAnchor = false;
+	POINT anchorPt{0, 0};
+	if (isComposing()) {
+		RECT rc{};
+		if (inputRect(session, &rc)) {
+			x = rc.left;
+			y = rc.bottom;
+			anchorPt = {x, y};
+			hasAnchor = true;
+		}
+	}
+	syncCandidateDpi(session, hasAnchor ? &anchorPt : nullptr, true);
 	// FIXME: reuse the window whenever possible
 	messageWindow_ = make_unique<Ime::MessageWindow>(this, session);
 	messageWindow_->setFont(font_);
 	messageWindow_->setText(message);
-	
-	int x = 0, y = 0;
-	if(isComposing()) {
-		RECT rc;
-		if(inputRect(session, &rc)) {
-			x = rc.left;
-			y = rc.bottom;
-		}
-	}
 	messageWindow_->move(x, y);
 	messageWindow_->show();
 
@@ -1288,61 +1510,98 @@ void CALLBACK TextService::onMessageTimeout(HWND hwnd, UINT msg, UINT_PTR id, DW
 void TextService::updateLangButtons() {
 }
 
-int TextService::candFontHeight() {
-	int candFontHeight_ = -candFontSize_;
-	HDC hdc = GetDC(NULL);
-	if (hdc)
-	{
-		candFontHeight_ = -MulDiv(candFontSize_, GetDeviceCaps(hdc, LOGPIXELSY), 72);
-		ReleaseDC(NULL, hdc);
-	}
-	return candFontHeight_;
+int TextService::candFontHeight(int dpi) const {
+	const int effDpi = (dpi >= 48 && dpi <= 480) ? dpi : querySystemFallbackDpi();
+	const double scale = uiStyleLoader_.current().fontScale;
+	const int px = (std::max)(8, static_cast<int>(std::lround(
+		static_cast<double>(candFontSize_) * scale * static_cast<double>(effDpi) / 72.0)));
+	return -px;
 }
 
-int TextService::candCommentFontHeight() {
-	int candFontHeight_ = -candCommentFontSize_;
-	HDC hdc = GetDC(NULL);
-	if (hdc)
-	{
-		candFontHeight_ = -MulDiv(candCommentFontSize_, GetDeviceCaps(hdc, LOGPIXELSY), 72);
-		ReleaseDC(NULL, hdc);
-	}
-	return candFontHeight_;
+int TextService::candCommentFontHeight(int dpi) const {
+	const int effDpi = (dpi >= 48 && dpi <= 480) ? dpi : querySystemFallbackDpi();
+	const double scale = uiStyleLoader_.current().fontScale;
+	const int px = (std::max)(8, static_cast<int>(std::lround(
+		static_cast<double>(candCommentFontSize_) * scale * static_cast<double>(effDpi) / 72.0)));
+	return -px;
 }
 
-void TextService::applyCandidateAppearanceNow() {
+int TextService::resolveTargetDpi(Ime::EditSession* session, const POINT* anchorPt) const {
+	HWND candHwnd = candidateWindow_ ? candidateWindow_->hwnd() : nullptr;
+	HWND ownerHwnd = resolveSessionOwnerWindow(session);
+	return queryEffectiveDpi(candHwnd, ownerHwnd, anchorPt);
+}
+
+bool TextService::syncCandidateDpi(Ime::EditSession* session, const POINT* anchorPt, bool deferRefresh) {
+	const int targetDpi = resolveTargetDpi(session, anchorPt);
+	const double targetScale = uiStyleLoader_.current().fontScale;
+	const bool dpiChanged = (targetDpi != currentFontDpi_);
+	const bool scaleChanged = (std::fabs(targetScale - appliedFontScale_) >= 0.001);
+	if (candidateWindow_) {
+		candidateWindow_->setEffectiveDpi(targetDpi);
+	}
+	if (!dpiChanged && !scaleChanged) {
+		return false;
+	}
+	currentFontDpi_ = targetDpi;
+	appliedFontScale_ = targetScale;
+	updateFont_ = true;
+	applyCandidateAppearanceNow(deferRefresh);
+	std::wostringstream log;
+	log << L"[TextService::syncCandidateDpi] target_dpi=" << targetDpi
+		<< L" font_scale=" << targetScale
+		<< L" defer=" << boolText(deferRefresh);
+	appendCandidateWindowLog(log.str());
+	return true;
+}
+
+void TextService::onCandidateWindowDpiChanged(int dpi) {
+	if (dpi < 48 || dpi > 480 || !candidateWindow_) {
+		return;
+	}
+	const int awareness = queryWindowAwareness(candidateWindow_->hwnd());
+	if (awareness == kDpiAwarenessUnaware || awareness == kDpiAwarenessSystemAware) {
+		return;
+	}
+	candidateWindow_->setEffectiveDpi(dpi);
+	if (dpi == currentFontDpi_) {
+		return;
+	}
+	currentFontDpi_ = dpi;
+	appliedFontScale_ = uiStyleLoader_.current().fontScale;
+	updateFont_ = true;
+	applyCandidateAppearanceNow(false);
+}
+
+void TextService::applyCandidateAppearanceNow(bool deferRefresh) {
 	if (!updateFont_) {
 		return;
 	}
 
-	HFONT baseFont = font_;
-	if (!baseFont) {
-		baseFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-	}
+	HFONT oldFont = font_;
+	HFONT oldCommentFont = commentFont_;
+	HFONT baseFont = oldFont ? oldFont : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 
 	LOGFONT lf{};
 	GetObject(baseFont, sizeof(lf), &lf);
-	if (font_) {
-		::DeleteObject(font_);
-		font_ = nullptr;
-	}
-	if (commentFont_) {
-		::DeleteObject(commentFont_);
-		commentFont_ = nullptr;
-	}
 
-	lf.lfHeight = candFontHeight();
+	lf.lfHeight = candFontHeight(currentFontDpi_);
+	lf.lfWidth = 0;
 	lf.lfWeight = FW_NORMAL;
 	if (!candFontName_.empty()) {
 		wcsncpy_s(lf.lfFaceName, _countof(lf.lfFaceName), candFontName_.c_str(), _TRUNCATE);
 	}
-	font_ = CreateFontIndirect(&lf);
+	HFONT newFont = CreateFontIndirect(&lf);
 
-	lf.lfHeight = candCommentFontHeight();
+	lf.lfHeight = candCommentFontHeight(currentFontDpi_);
+	lf.lfWidth = 0;
 	const std::wstring& commentFontName =
 		candCommentFontName_.empty() ? std::wstring(kDefaultCommentFontFace) : candCommentFontName_;
 	wcsncpy_s(lf.lfFaceName, _countof(lf.lfFaceName), commentFontName.c_str(), _TRUNCATE);
-	commentFont_ = CreateFontIndirect(&lf);
+	HFONT newCommentFont = CreateFontIndirect(&lf);
+
+	font_ = newFont;
+	commentFont_ = newCommentFont;
 	updateFont_ = false;
 
 	if (messageWindow_) {
@@ -1351,11 +1610,22 @@ void TextService::applyCandidateAppearanceNow() {
 	if (candidateWindow_) {
 		candidateWindow_->beginBatchUpdate();
 		candidateWindow_->resetStickyWidth();
+		candidateWindow_->setEffectiveDpi(currentFontDpi_);
 		candidateWindow_->setFont(font_);
 		candidateWindow_->setCommentFont(commentFont_);
 		candidateWindow_->endBatchUpdate();
 	}
-	refreshCandidateAppearance();
+
+	if (oldFont) {
+		::DeleteObject(oldFont);
+	}
+	if (oldCommentFont) {
+		::DeleteObject(oldCommentFont);
+	}
+
+	if (!deferRefresh) {
+		refreshCandidateAppearance();
+	}
 }
 
 void TextService::refreshCandidateAppearance() {

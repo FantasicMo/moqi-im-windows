@@ -76,6 +76,8 @@ public:
     void setCommentHighlightColor(COLORREF color);
     void setUiStyle(const CandidateUiStyle& style);
     const CandidateUiStyle& uiStyle() const { return uiStyle_; }
+    void setEffectiveDpi(int dpi);
+    int effectiveDpi() const { return windowDpi(); }
     int scaledPx(int dip) const;
     int scaledCaretGapY() const { return scaledPx(uiStyle_.caretGapY); }
     int scaledCaretGapX() const { return scaledPx(uiStyle_.caretGapX); }
@@ -158,6 +160,7 @@ private:
     DWORD cachedDwmBorderAttr_;
     bool cachedDwmShadow_;
     int batchDepth_;
+    int effectiveDpi_;
     int measuredWidth_;
     int measuredHeight_;
     int sessionStickyWidth_;

@@ -38,6 +38,7 @@ constexpr DWORD kDwmwcpDoNotRound = 1;
 constexpr DWORD kDwmwcpRound = 2;
 constexpr DWORD kDwmwcpRoundSmall = 3;
 constexpr DWORD kDwmwaColorNone = 0xFFFFFFFEu;
+constexpr UINT kWmDpiChanged = 0x02E0;
 
 struct DwmMargins {
     int cxLeftWidth;
@@ -492,6 +493,7 @@ CandidateWindow::CandidateWindow(Ime::TextService* service, Ime::EditSession* se
       cachedDwmBorderAttr_(0),
       cachedDwmShadow_(false),
       batchDepth_(0),
+      effectiveDpi_(0),
       measuredWidth_(0),
       measuredHeight_(0),
       sessionStickyWidth_(0),
@@ -641,6 +643,7 @@ void CandidateWindow::ensureLabelFont() {
         const int sign = origHeight < 0 ? -1 : 1;
         const int mag = (std::max)(8, static_cast<int>(std::lround(std::abs(origHeight) * scale)));
         lf.lfHeight = sign * mag;
+        lf.lfWidth = 0;
         labelFont_ = ::CreateFontIndirectW(&lf);
     }
     cachedLabelBaseHeight_ = origHeight;
@@ -648,7 +651,26 @@ void CandidateWindow::ensureLabelFont() {
     cachedLabelScale_ = scale;
 }
 
+void CandidateWindow::setEffectiveDpi(int dpi) {
+    if (dpi < 48 || dpi > 480) {
+        return;
+    }
+    if (effectiveDpi_ != dpi) {
+        effectiveDpi_ = dpi;
+        sessionStickyWidth_ = 0;
+        if (batchDepth_ == 0) {
+            recalculateSize();
+            if (isVisible()) {
+                ::InvalidateRect(hwnd_, NULL, FALSE);
+            }
+        }
+    }
+}
+
 int CandidateWindow::windowDpi() const {
+    if (effectiveDpi_ >= 48 && effectiveDpi_ <= 480) {
+        return effectiveDpi_;
+    }
     return static_cast<int>(queryWindowDpi(hwnd_));
 }
 
@@ -1433,6 +1455,17 @@ LRESULT CandidateWindow::wndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
+    case kWmDpiChanged: {
+        const int newDpi = static_cast<int>(HIWORD(wp));
+        if (newDpi >= 48 && newDpi <= 480) {
+            if (auto* textService = static_cast<Moqi::TextService*>(textService_)) {
+                textService->onCandidateWindowDpiChanged(newDpi);
+            } else {
+                setEffectiveDpi(newDpi);
+            }
+        }
+        return 0;
+    }
     default:
         return Window::wndProc(msg, wp, lp);
     }
